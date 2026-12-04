@@ -1287,6 +1287,33 @@ suite('Ecode sync service', () => {
     assert.strictEqual(retry.pushed, 2);
   });
 
+  test('directory pull isolates sibling content, deletion, and baseline', async () => {
+    const harness = createHarness(root, baseUrl);
+    folders.push({ id: 'app', name: 'App', parentId: 'type-1' },
+      { id: 'app2', name: 'App2', parentId: 'type-1' });
+    files.push({ id: 'b', parentId: 'app', name: 'b.js', content: '1' },
+      { id: 'c', parentId: 'app2', name: 'c.js', content: '2' });
+    await harness.service.pull(() => undefined);
+    const sibling = harness.store.manifest.files['Type/App2/c.js'];
+    const originalSibling = { ...sibling };
+    files.splice(files.findIndex(f => f.id === 'c'), 1);
+    files.find(f => f.id === 'b')!.content = '3';
+    files[0].status = 500;
+    const result = await harness.service.pull(() => undefined, undefined, 'Type/App');
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.pulled, 1);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'ecode/Type/App/b.js'), 'utf8'), '3');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'ecode/Type/App2/c.js'), 'utf8'), '2');
+    assert.deepStrictEqual(harness.store.manifest.files['Type/App2/c.js'], originalSibling);
+    files.splice(files.findIndex(f => f.id === 'b'), 1);
+    const deletion = await harness.service.pull(() => undefined, undefined, 'Type/App');
+    assert.strictEqual(deletion.deletedLocal, 1);
+    await assert.rejects(harness.service.pull(() => undefined, undefined, '../outside'), /穿越/);
+    await assert.rejects(harness.service.pull(() => undefined, undefined, 'Type/Missing'), /不存在/);
+    harness.store.manifest.updatedAt = new Date(0).toISOString();
+    await assert.rejects(harness.service.pull(() => undefined, undefined, 'Type/App'), /全量拉取/);
+  });
+
   test('blocks a GBK-incompatible change set before target preflight requests', async () => {
     const content = `const icon = '${String.fromCodePoint(0x1f600)}';\n`;
     const artifact: ReleaseArtifact = {

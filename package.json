@@ -62,6 +62,11 @@
         "icon": "$(cloud-download)"
       },
       {
+        "command": "ecode.pullDirectory",
+        "title": "Ecode: 仅拉取此目录",
+        "icon": "$(cloud-download)"
+      },
+      {
         "command": "ecode.refreshChanges",
         "title": "Ecode: 刷新本地与远端变更",
         "icon": "$(refresh)"
@@ -208,6 +213,10 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "ecode.pullDirectory",
+          "when": "false"
+        },
+        {
           "command": "ecode.openDiff",
           "when": "false"
         },
@@ -316,6 +325,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "ecode.pullDirectory",
+          "when": "view == ecode.workspace && viewItem =~ /^ecode[.]lifecycle[.]folder($|[.])/",
+          "group": "1_sync"
+        },
         {
           "command": "ecode.publishResourceFolder",
           "when": "view == ecode.workspace && viewItem == ecode.lifecycle.folder.unreleased",

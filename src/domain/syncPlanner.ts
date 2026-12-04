@@ -12,7 +12,9 @@ export function buildSyncPlan(
   remoteFiles: Map<string, RemoteFileContent>,
   unsupported: SyncChange[] = [],
   presentRemotePaths: ReadonlySet<string> = new Set(remoteFiles.keys()),
+  directory?: string,
 ): SyncPlan {
+  const inScope = (p: string): boolean => !directory || p.startsWith(directory + '/') || p === directory;
   const paths = new Set([
     ...Object.keys(manifest.files),
     ...localFiles.keys(),
@@ -20,7 +22,7 @@ export function buildSyncPlan(
   ]);
   const changes: SyncChange[] = [];
 
-  for (const path of [...paths].sort()) {
+  for (const path of [...paths].filter(inScope).sort()) {
     const baseline = manifest.files[path];
     const local = localFiles.get(path);
     const remote = remoteFiles.get(path);
@@ -86,7 +88,7 @@ export function buildSyncPlan(
     }
   }
 
-  changes.push(...unsupported);
+  changes.push(...unsupported.filter(item => inScope(item.path)));
   for (const item of changes) {
     const local = localFiles.get(item.path);
     const remote = remoteFiles.get(item.path);

@@ -1,6 +1,6 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { assertNoCaseCollisions } from '../domain/paths';
+import { assertNoCaseCollisions, assertNoSymlinkSegments, resolveSafeLocalPath } from '../domain/paths';
 import {
   formatResourceLimit,
   hashFileBytes,
@@ -28,18 +28,26 @@ export class LocalWorkspaceScanner {
   async scan(
     syncRoot: string,
     resourceRoots: ReadonlySet<string> = new Set(),
+    directory?: string,
   ): Promise<LocalScan> {
     const files = new Map<string, LocalFileState>();
     const directories = new Set<string>();
     const unsupported: SyncChange[] = [];
+    const start = directory ? resolveSafeLocalPath(syncRoot, directory) : syncRoot;
+    if (directory) {
+      assertNoSymlinkSegments(syncRoot, start);
+    }
     try {
-      await fs.access(syncRoot);
-    } catch {
+      await fs.access(start);
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
       return { files, directories, unsupported };
     }
 
     const discoveredFiles: LocalFileEntry[] = [];
-    const pendingDirectories = [syncRoot];
+    const pendingDirectories = [start];
     for (let index = 0; index < pendingDirectories.length; index++) {
       const directory = pendingDirectories[index];
       for (const entry of await fs.readdir(directory, { withFileTypes: true })) {

@@ -257,6 +257,8 @@ class ExtensionController {
       vscode.commands.registerCommand('ecode.deleteEnvironment', (argument?: unknown) =>
         this.runCommandSafely(() => this.deleteEnvironment(argument))),
       vscode.commands.registerCommand('ecode.pull', () => this.pull()),
+      vscode.commands.registerCommand('ecode.pullDirectory', (node: unknown) =>
+        this.runCommandSafely(() => this.pull(requireLifecycleTreePath(node, 'folder'), node))),
       vscode.commands.registerCommand('ecode.refreshChanges', () => this.refreshChanges()),
       vscode.commands.registerCommand('ecode.pushSelected', () =>
         this.runCommandSafely(() => this.pushSelected())),
@@ -1064,19 +1066,28 @@ class ExtensionController {
     return completed === true;
   }
 
-  private async pull(): Promise<boolean> {
+  private async pull(directory?: string, node?: unknown): Promise<boolean> {
     const profile = await this.requireProfile();
     if (!profile) {
       return false;
     }
+    if (directory) {
+      const root = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
+      if (!node || typeof node !== 'object' || !('localResourceUri' in node)
+        || !(node.localResourceUri instanceof vscode.Uri)
+        || !sameLocalPath(node.localResourceUri.fsPath, resolveSafeLocalPath(root, directory))) {
+        throw new Error('请在活动环境的源码目录中重新选择文件夹');
+      }
+    }
     const result = await this.runExclusive('正在拉取...', async () => {
       const result = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: 'Ecode: 全量拉取',
+        title: directory ? `Ecode: 拉取 ${directory}` : 'Ecode: 全量拉取',
         cancellable: true,
       }, (progress, token) => this.service.pull(
         message => progress.report({ message }),
         token,
+        directory,
       ));
       await this.formMetadataRegistry.reload(profile, this.store);
       await this.refreshAiSupport(false);
@@ -2616,6 +2627,7 @@ class ExtensionController {
     // Store 与两个 Watcher 必须在同一个同步片段中切换，避免后续异步刷新失败时
     // 留下“新 Store + 旧 Watcher”的混合上下文。
     this.store.setWorkspaceFolder(profile.workspaceFolder);
+    this.service.resetEnvironmentState();
     this.changes = [];
     this.configureLocalWatcher(profile);
     this.aiRequests.configure(profile.workspaceFolder);

@@ -74,6 +74,11 @@ export class EcodeSyncService {
   private lastPlan: SyncPlan | undefined;
   private lastRemoteFiles = new Map<string, RemoteFileContent>();
 
+  resetEnvironmentState(): void {
+    this.lastPlan = undefined;
+    this.lastRemoteFiles.clear();
+  }
+
   constructor(
     private readonly store: WorkspaceStore,
     private readonly auth: AuthManager,
@@ -685,13 +690,20 @@ export class EcodeSyncService {
   async pull(
     onProgress: (message: string) => void,
     cancellation?: CancellationLike,
+    directory?: string,
   ): Promise<SyncOperationResult> {
     const context = await this.loadContext();
+    if (directory !== undefined) {
+      normalizeRemotePath(directory);
+      if (!isManifestInitialized(context.manifest)) {
+        throw new Error('按目录拉取前请先执行全量拉取');
+      }
+    }
     await fs.mkdir(context.syncRoot, { recursive: true });
 
     onProgress('正在验证连接...');
     const remote = await this.withAuthentication(context.profile, api =>
-      this.remoteScanner.scan(api, onProgress, cancellation),
+      this.remoteScanner.scan(api, onProgress, cancellation, directory),
     );
     await this.saveRemoteCatalog(context.syncRoot, context.fingerprint, remote);
     try {
@@ -704,7 +716,7 @@ export class EcodeSyncService {
     }
 
     onProgress('正在扫描本地文件...');
-    const local = await this.localScanner.scan(context.syncRoot, remote.resourceRoots);
+    const local = await this.localScanner.scan(context.syncRoot, remote.resourceRoots, directory);
     onProgress('正在计算同步计划...');
     const plan = buildSyncPlan(
       context.manifest,
@@ -712,6 +724,7 @@ export class EcodeSyncService {
       remote.files,
       [...remote.unsupported, ...local.unsupported],
       remote.presentPaths,
+      directory,
     );
     const result = emptyResult();
     result.failed += remote.errors.length;
@@ -873,21 +886,35 @@ export class EcodeSyncService {
           context.formMetadataCache,
           remote,
           api,
+          directory,
         ),
       );
     } catch (error: unknown) {
       this.output.warn(`表单元数据缓存更新失败，不影响源码拉取: ${errorMessage(error)}`);
     }
-    this.lastRemoteFiles = remote.files;
-
-    const refreshedLocal = await this.localScanner.scan(context.syncRoot, remote.resourceRoots);
-    this.lastPlan = buildSyncPlan(
+    const refreshedLocal = await this.localScanner.scan(context.syncRoot, remote.resourceRoots, directory);
+    const nextPlan = buildSyncPlan(
       context.manifest,
       refreshedLocal.files,
       remote.files,
       [...remote.unsupported, ...refreshedLocal.unsupported],
       remote.presentPaths,
+      directory,
     );
+    if (directory) {
+      const outside = (item: SyncChange): boolean => !isPathAtOrBelow(item.path, directory);
+      for (const [p, file] of this.lastRemoteFiles) {
+        if (!isPathAtOrBelow(p, directory)) {
+          remote.files.set(p, file);
+        }
+      }
+      nextPlan.changes.push(...(this.lastPlan?.changes.filter(outside) ?? []));
+      nextPlan.changes.sort((a, b) => a.path.localeCompare(b.path));
+      nextPlan.executable.push(...(this.lastPlan?.executable.filter(outside) ?? []));
+      nextPlan.blocked.push(...(this.lastPlan?.blocked.filter(outside) ?? []));
+    }
+    this.lastRemoteFiles = remote.files;
+    this.lastPlan = nextPlan;
     result.success = result.failed === 0;
     return result;
     } finally {
@@ -2497,10 +2524,11 @@ export class EcodeSyncService {
     cache: FormMetadataCache,
     remote: RemoteScan,
     api: FileApi,
+    directory?: string,
   ): Promise<void> {
     const nextFiles = { ...cache.files };
     for (const cachedPath of Object.keys(nextFiles)) {
-      if (!remote.presentPaths.has(cachedPath)) {
+      if ((!directory || isPathAtOrBelow(cachedPath, directory)) && !remote.presentPaths.has(cachedPath)) {
         delete nextFiles[cachedPath];
       }
     }
