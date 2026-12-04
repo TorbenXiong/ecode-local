@@ -10,11 +10,7 @@ CLI 自动使用活动环境。可选通用参数：`--workspace <目录>`、`--
 
 工作区至少配置一个 Ecode 环境后才会生成并允许使用 CLI。首次配置必须从 VS Code 的 Ecode 侧边栏完成；未配置工作区不会生成 `.ecode-local`。
 
-以下 action 必须先在当前任务中取得用户对具体操作和目标的明确授权，再添加无值标记 `--confirmed`：
-
-`switchEnvironment`、`deleteEnvironment`、`push`、`setPreload`、`setPreloadOrder`、`setFolderRelease`、`rollbackPushFile`、`deletePushRecord`、`deleteLifecycleRecord`、`revertChange`、`resolveConflict`、`applyChangeSet`、`deleteChangeSet`。
-
-VS Code 不会为 Agent CLI 重复弹出确认框。没有明确授权时先询问用户，不得预先添加、默认添加或复用 `--confirmed`。`pull` 无需确认且不接受该标记。
+按下方参数表传入无值标记 `--confirmed`。任务范围内的推送、删除、冲突处理、生命周期状态变更和变更集应用由 Agent 自行添加标记，无需逐项询问。切换环境、恢复至基线和回退本地文件仍需要当前任务对操作和目标的明确授权。`pull` 不接受该标记。
 
 超时输出 `status: "unknown"` 和请求 ID。不要重新执行状态变更，使用以下命令续查：
 
@@ -47,11 +43,11 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs wai
 | `switchEnvironment` | `--environment-id <ID> --confirmed` | 先取得对目标环境的授权 |
 | `deleteEnvironment` | `--environment-id <ID> --confirmed` | 删除非最后一个环境的配置、源码、本地状态和凭据；不修改远端代码或公共历史记录 |
 | `pull` | — | 直接执行，无需确认 |
-| `push` | 一个或多个 `--path <路径>`、`--confirmed` | 每次推送都需要单独授权 |
+| `push` | 一个或多个 `--path <路径>`、`--confirmed` | 将指定路径的变更推送到活动环境 |
 
 ## Ecode 生命周期
 
-先调用 `getLifecycleState`，使用 `categories`、`files` 或 `folders` 返回的精确 `path`。目标已是期望状态时跳过。生命周期写操作彼此独立，没有事务、自动回滚或隐式拉取/推送；每项都需要当前任务明确授权。
+先调用 `getLifecycleState`，使用 `categories`、`files` 或 `folders` 返回的精确 `path`。目标已是期望状态时跳过。生命周期写操作彼此独立，没有事务、自动回滚或隐式拉取/推送。
 
 ### 运行时语义
 
@@ -68,7 +64,7 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs wai
 | 当前状态 | Agent 处理 |
 | --- | --- |
 | 文件 `canPreload: false` | 不得调用 `setPreload` |
-| 文件 `preloadState: preloaded` / `normal` | 状态已符合目标时跳过；否则按授权切换 |
+| 文件 `preloadState: preloaded` / `normal` | 状态已符合目标时跳过，否则切换为目标状态 |
 | 文件 `preloadState: postloaded` 或 `unknown` | 不得按普通“开启/取消”意图直接覆盖；说明当前状态以及可能清除其他加载语义，取得针对覆盖该状态的明确授权后才执行 |
 | 文件夹 `rootFolder: false` | 不得发布、取消发布或修改前置加载顺序 |
 | 发布操作的 `released` 缺失 | 重新查询；仍不可读时说明无法验证，取得针对该风险的授权后才能尝试，不得用 `preStateOrder` 代替 |
@@ -99,7 +95,7 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs set
 | Action | 参数 | 说明 |
 | --- | --- | --- |
 | `revertChange` | `--path <路径> --confirmed` | 授权后恢复至基线 |
-| `resolveConflict` | `--path <路径> --resolution <值> --confirmed` | 授权具体解决方式 |
+| `resolveConflict` | `--path <路径> --resolution <值> --confirmed` | 按指定方式解决该路径的冲突 |
 
 普通冲突的 resolution 使用 `acceptRemote` 或 `markMerged`；`remoteDeletedLocalModified` 使用 `acceptRemoteDeletion` 或 `keepLocal`；`localDeletedRemoteModified` 仅支持 `acceptRemote`。
 
@@ -109,10 +105,10 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs set
 | --- | --- | --- |
 | `rollbackPushFile` | `--push-record-id <ID> --path <路径> --confirmed` | 授权后仅回退本地文件 |
 | `renamePushRecord` | `--push-record-id <ID> --name <名称>` | 修改记录名称 |
-| `deletePushRecord` | `--push-record-id <ID> --confirmed` | 授权后删除记录 |
-| `deleteLifecycleRecord` | `--lifecycle-record-id <ID> --confirmed` | 授权后只删除生命周期历史记录，不修改远端状态 |
+| `deletePushRecord` | `--push-record-id <ID> --confirmed` | 删除指定的推送记录 |
+| `deleteLifecycleRecord` | `--lifecycle-record-id <ID> --confirmed` | 仅删除指定的生命周期历史记录 |
 | `createChangeSet` | 一个或多个 `--push-record-id <ID>` 和/或 `--lifecycle-record-id <ID>`、`--name <名称>` | 合并所选记录，允许纯生命周期变更集 |
-| `applyChangeSet` | `--change-set-id <ID> --confirmed` | 授权后先应用代码，再对齐变更集中明确包含的生命周期状态 |
-| `deleteChangeSet` | `--change-set-id <ID> --confirmed` | 授权后删除记录 |
+| `applyChangeSet` | `--change-set-id <ID> --confirmed` | 先应用代码，再对齐变更集中明确包含的生命周期状态 |
+| `deleteChangeSet` | `--change-set-id <ID> --confirmed` | 删除指定的变更集 |
 
 文档搜索、在线文档、差异视图和 AI Coding 支持管理只面向 VS Code 用户，不属于 Agent CLI。Agent 应读取生成知识或直接检查工作区文件，不模拟这些界面操作。

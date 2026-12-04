@@ -70,6 +70,8 @@ suite('AI coding support', () => {
 
   test('updates only the managed AGENTS block and rejects malformed markers', () => {
     const original = '# Existing instructions\n\nKeep this.\n';
+    const previous = original + '\n<!-- ecode-local:ai-start -->\n'
+      + '- 推送必须有单独、明确的当前任务授权。\n<!-- ecode-local:ai-end -->\n';
     const generated = updateManagedAgentsContent(original, 'dev_env');
     const updated = updateManagedAgentsContent(generated, 'dev_env');
 
@@ -83,8 +85,9 @@ suite('AI coding support', () => {
     assert.match(generated, /当前环境项目知识位于 `.ecode-local\/dev_env\/ecode-ai\/`/);
     assert.match(generated, /所有扩展功能统一通过 Skill 提供的 `scripts\/ecode-agent\.cjs` 调用/);
     assert.match(generated, /不直接读写 `.ecode-local\/agent-cli\/`/);
-    assert.match(generated, /不自动执行远端推送、删除、冲突处理、生命周期状态变更或变更集应用/);
-    assert.match(generated, /推送必须有单独、明确的当前任务授权/);
+    assert.match(generated, /任务范围内的远端推送、删除、冲突处理、生命周期状态变更和变更集应用可直接执行/);
+    assert.doesNotMatch(generated, /当前任务授权/);
+    assert.strictEqual(updateManagedAgentsContent(previous, 'dev_env'), generated);
     assert.strictEqual(updated, generated);
     assert.strictEqual(removeManagedAgentsContent(generated), original);
     assert.throws(
@@ -232,7 +235,7 @@ suite('AI coding support', () => {
     );
     assert.throws(
       () => parseAiInvocation({ action: 'push', paths: ['Type/a.js'] }),
-      /明确授权/,
+      /confirmed: true/,
     );
     assert.throws(
       () => parseAiInvocation({ action: 'pull', confirmed: true }),

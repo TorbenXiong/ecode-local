@@ -145,9 +145,7 @@ export function parseAiInvocation(value: unknown): AiInvocation {
   const invocation: AiInvocation = { action };
   if (AI_CONFIRMATION_ACTIONS.includes(action as never)) {
     if (value.confirmed !== true) {
-      throw new Error(
-        `AI action ${action} 需要先取得用户明确授权，并设置 confirmed: true`,
-      );
+      throw new Error(`AI action ${action} 需要设置 confirmed: true`);
     }
     invocation.confirmed = true;
   } else if (value.confirmed !== undefined) {
