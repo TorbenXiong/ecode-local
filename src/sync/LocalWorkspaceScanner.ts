@@ -126,20 +126,28 @@ export class LocalWorkspaceScanner {
   async scan(
     syncRoot: string,
     resourceRoots: ReadonlySet<string> = new Set(),
+    directory?: string,
   ): Promise<LocalScan> {
     const revision = ++this.statusRevision;
     this.statusSnapshot = undefined;
     const files = new Map<string, LocalFileState>();
     const directories = new Set<string>();
     const unsupported: SyncChange[] = [];
+    const start = directory ? resolveSafeLocalPath(syncRoot, directory) : syncRoot;
+    if (directory) {
+      assertNoSymlinkSegments(syncRoot, start);
+    }
     try {
-      await fs.access(syncRoot);
-    } catch {
+      await fs.access(start);
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
       return { files, directories, unsupported };
     }
 
     const discoveredFiles: LocalFileEntry[] = [];
-    const pendingDirectories = [syncRoot];
+    const pendingDirectories = [start];
     for (let index = 0; index < pendingDirectories.length; index++) {
       const directory = pendingDirectories[index];
       for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -177,7 +185,8 @@ export class LocalWorkspaceScanner {
     assertNoCaseCollisions(files.keys());
     assertNoCaseCollisions(directories);
     unsupported.sort((left, right) => left.path.localeCompare(right.path));
-    if (this.statusRevision === revision) {
+    // 增量刷新需要完整环境索引，目录扫描只能返回给本次拉取使用。
+    if (directory === undefined && this.statusRevision === revision) {
       this.statusSnapshot = {
         root: syncRoot,
         resourceRoots: JSON.stringify([...resourceRoots].sort()),
@@ -293,7 +302,7 @@ function fileSummary({ path, kind, hash, size }: LocalFileState): LocalFileSumma
   return { path, kind, hash, size };
 }
 
-function isResourcePath(
+export function isResourcePath(
   remotePath: string,
   resourceRoots: ReadonlySet<string>,
 ): boolean {

@@ -35,6 +35,7 @@ import type {
   LifecycleChange,
   LifecycleChangeRecord,
   PromotionCandidate,
+  ReleaseArtifact,
   PushRecord,
   SyncChange,
   SyncOperationResult,
@@ -45,6 +46,7 @@ import { WorkspaceFormMetadataRegistry } from './language/WorkspaceFormMetadataR
 import { WorkspaceStore } from './storage/WorkspaceStore';
 import { PromotionStore } from './storage/PromotionStore';
 import { detectLegacyProjects } from './storage/LegacyProjectGuard';
+import { checkFormFields } from './sync/FormFieldCheck';
 import {
   EcodeSyncService,
   SyncCancelledError,
@@ -63,6 +65,8 @@ import {
   type EnvironmentTreeState,
 } from './ui/EcodeTreeProvider';
 import { LifecycleTreeDecorationProvider } from './ui/LifecycleTreeDecorationProvider';
+import { registerSourceDiagnostics } from './ui/SourceDiagnostics';
+import { openTextMergeEditor } from './ui/TextMergeEditor';
 import { WorkspaceChangeDecorationProvider } from './ui/WorkspaceChangeDecorationProvider';
 import {
   PROMOTION_DIFF_SCHEME,
@@ -262,6 +266,8 @@ class ExtensionController {
       vscode.commands.registerCommand('ecode.deleteEnvironment', (argument?: unknown) =>
         this.runCommandSafely(() => this.deleteEnvironment(argument))),
       vscode.commands.registerCommand('ecode.pull', () => this.pull()),
+      vscode.commands.registerCommand('ecode.pullDirectory', (node: unknown) =>
+        this.runCommandSafely(() => this.pull(requireLifecycleTreePath(node, 'folder'), node))),
       vscode.commands.registerCommand('ecode.refreshChanges', () => this.refreshChanges()),
       vscode.commands.registerCommand('ecode.pushSelected', () =>
         this.runCommandSafely(() => this.pushSelected())),
@@ -300,12 +306,23 @@ class ExtensionController {
       vscode.commands.registerCommand('ecode.openDiff', (change: SyncChange) => this.openDiff(change)),
       vscode.commands.registerCommand('ecode.revertChange', (change?: SyncChange) =>
         this.revertChange(change)),
-      vscode.commands.registerCommand('ecode.resolveConflict', (change: SyncChange) =>
-        this.resolveConflict(change)),
+      vscode.commands.registerCommand('ecode.resolveConflict', (item?: SyncChange | { change: SyncChange }) =>
+        this.runCommandSafely(async () => {
+          const change = item && 'change' in item ? item.change : item;
+          const selected = change ?? (await vscode.window.showQuickPick(
+            this.changes.filter(entry => entry.status === 'conflict').map(entry => ({ label: entry.path, entry })),
+            { title: '选择要解决的冲突' },
+          ))?.entry;
+          if (selected) {
+            await this.resolveConflict(selected);
+          }
+        })),
       vscode.commands.registerCommand('ecode.createChangeSet', () =>
         this.runCommandSafely(() => this.createChangeSet())),
       vscode.commands.registerCommand('ecode.applyChangeSet', (argument?: unknown) =>
         this.runCommandSafely(() => this.applyChangeSet(argument))),
+      vscode.commands.registerCommand('ecode.checkChangeSetFields', (argument?: unknown) =>
+        this.runCommandSafely(() => this.showChangeSetFieldCheck(argument))),
       vscode.commands.registerCommand('ecode.deleteChangeSet', (argument?: unknown) =>
         this.runCommandSafely(() => this.deleteChangeSet(argument))),
       vscode.commands.registerCommand('ecode.refreshAiSupport', () =>
@@ -1077,19 +1094,28 @@ class ExtensionController {
     return completed === true;
   }
 
-  private async pull(): Promise<boolean> {
+  private async pull(directory?: string, node?: unknown): Promise<boolean> {
     const profile = await this.requireProfile();
     if (!profile) {
       return false;
     }
+    if (directory) {
+      const root = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
+      if (!node || typeof node !== 'object' || !('localResourceUri' in node)
+        || !(node.localResourceUri instanceof vscode.Uri)
+        || !sameLocalPath(node.localResourceUri.fsPath, resolveSafeLocalPath(root, directory))) {
+        throw new Error('请在活动环境的源码目录中重新选择文件夹');
+      }
+    }
     const result = await this.runExclusive('正在拉取...', async () => {
       const result = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
-        title: 'Ecode: 全量拉取',
+        title: directory ? `Ecode: 拉取 ${directory}` : 'Ecode: 全量拉取',
         cancellable: true,
       }, (progress, token) => this.service.pull(
         message => progress.report({ message }),
         token,
+        directory,
       ));
       await this.formMetadataRegistry.reload(profile, this.store);
       await this.refreshAiSupport(false);
@@ -1561,10 +1587,40 @@ class ExtensionController {
     );
   }
 
+  private async checkChangeSetFields(changeSet: ChangeSet, target: EnvironmentProfile, artifacts: ReleaseArtifact[]) {
+    const source = await this.store.getEnvironment(changeSet.sourceEnvironmentId);
+    const readCache = (environment: EnvironmentProfile) => this.store.loadFormMetadataCache(
+      serverFingerprint(environment.serverUrl, environment.username),
+      resolveEnvironmentSourceRoot(environment.workspaceFolder, environment.directory),
+    );
+    const [from, to] = await Promise.all([source && readCache(source), readCache(target)]);
+    const report = checkFormFields(artifacts, from, to);
+    output.info(`字段检查 ${changeSet.name}（${source?.name ?? '来源环境已删除'} → ${target.name}）：`
+      + `${report.checked} 处表名和字段一致，${report.logicalMatches} 处表标识和字段一致但缺少物理表名，`
+      + `${report.findings.length} 项待核对（基于本地字段缓存）`);
+    for (const finding of report.findings) {
+      output.warn(finding);
+    }
+    return report;
+  }
+
+  private async showChangeSetFieldCheck(argument?: unknown): Promise<void> {
+    const target = await this.store.getActiveEnvironment();
+    if (!target) {
+      throw new Error('请先配置目标环境');
+    }
+    const store = this.promotionStore(target.workspaceFolder);
+    const changeSet = await this.selectChangeSet(store, argument, `选择要在“${target.name}”核对字段的变更集`);
+    if (changeSet) {
+      await this.checkChangeSetFields(changeSet, target, await store.materializeChangeSet(changeSet));
+      output.show(true);
+    }
+  }
+
   private async applyChangeSet(
     argument?: unknown,
     confirmationSource: ConfirmationSource = 'vscode',
-  ): Promise<DeploymentRecord['status'] | false> {
+  ): Promise<{ deploymentStatus: DeploymentRecord['status']; fieldWarnings?: string[] } | false> {
     const target = await this.store.getActiveEnvironment();
     if (!target) {
       throw new Error('请先配置并激活当前环境');
@@ -1615,6 +1671,11 @@ class ExtensionController {
         preflight.files,
       ));
     }
+    const fields = await this.checkChangeSetFields(changeSet, target, artifacts);
+    const fieldWarnings = [...fields.findings];
+    if (fields.logicalMatches) {
+      fieldWarnings.push(`${fields.logicalMatches} 处表标识和字段一致，缓存缺少物理表名。`);
+    }
     if (confirmationSource === 'vscode') {
       const preloadCount = lifecycleChanges.filter(change =>
         change.kind === 'filePreload').length;
@@ -1627,9 +1688,15 @@ class ExtensionController {
           + `本次将处理 ${artifacts.length} 个文件、${preloadCount} 项文件前置、`
           + `${orderCount} 项加载顺序、${releaseCount} 项发布状态，`
           + '生命周期配置只会在代码全部成功后执行。',
-        { modal: true },
+        { modal: true, detail: fieldWarnings.length
+          ? `字段检查：\n${fieldWarnings.slice(0, 3).join('\n')}`
+          : undefined },
         '确认应用',
+        ...(fieldWarnings.length ? ['查看完整字段报告'] : []),
       );
+      if (confirmation === '查看完整字段报告') {
+        output.show(true);
+      }
       if (confirmation !== '确认应用') {
         return false;
       }
@@ -1717,7 +1784,10 @@ class ExtensionController {
         return record.status;
       },
     );
-    return completed ?? false;
+    return completed ? {
+      deploymentStatus: completed,
+      ...(fieldWarnings.length ? { fieldWarnings } : {}),
+    } : false;
   }
 
   private async deleteChangeSet(
@@ -1904,7 +1974,13 @@ class ExtensionController {
       });
       return completed === true;
     }
+    const mergeProfile = !explicitResolution && change.conflictReason === 'bothModified' && change.kind !== 'resource'
+      ? await this.store.getProfile() : undefined;
     const actions = [
+      ...(mergeProfile ? [
+        { label: '打开三方合并', description: '查看基线、本地和远端，在独立草稿中合并', value: 'openMerge' as const },
+        { label: '应用已保存的合并草稿', description: '复核两端后更新本地源码和基线', value: 'applyMerge' as const },
+      ] : []),
       {
         label: '接受最新远端',
         description: '先备份本地内容，再以远端内容替换本地',
@@ -1934,6 +2010,30 @@ class ExtensionController {
         );
     if (!action) {
       return false;
+    }
+
+    if (mergeProfile && (action.value === 'openMerge' || action.value === 'applyMerge')) {
+      const completed = await this.runExclusive('正在处理合并草稿...', async () => {
+        const profile = await this.store.getProfile();
+        if (!profile || profile.environmentId !== mergeProfile.environmentId
+          || profile.workspaceFolder !== mergeProfile.workspaceFolder || profile.serverUrl !== mergeProfile.serverUrl
+          || profile.username !== mergeProfile.username) {
+          throw new Error('活动环境已切换，请重新选择冲突');
+        }
+        if (action.value === 'openMerge') {
+          const root = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
+          requireSavedMergeFiles(resolveSafeLocalPath(root, change.path));
+          const inputs = await this.service.prepareTextMerge(change.path);
+          await openTextMergeEditor(inputs);
+          vscode.window.showInformationMessage('完成合并并保存后，在该冲突上选择“应用已保存的合并草稿”。');
+        } else {
+          await this.service.applyTextMerge(change.path, requireSavedMergeFiles);
+          this.changes = this.service.getLastPlan()?.changes ?? [];
+          vscode.window.showInformationMessage('合并草稿已应用到本地，远端版本已设为基线。');
+        }
+        return true;
+      });
+      return completed === true;
     }
 
     if (confirmationSource === 'vscode') {
@@ -2620,8 +2720,14 @@ class ExtensionController {
       this.pendingLocalPaths.add(path.relative(syncRoot, uri.fsPath).split(path.sep).join('/'));
       this.scheduleLocalRefresh(profile);
     };
+    const fingerprint = serverFingerprint(profile.serverUrl, profile.username);
     this.localWatcher = vscode.Disposable.from(
       watcher,
+      registerSourceDiagnostics(
+        syncRoot,
+        () => this.service.getResourceRoots(syncRoot, fingerprint),
+        output,
+      ),
       watcher.onDidCreate(schedule),
       watcher.onDidChange(schedule),
       watcher.onDidDelete(schedule),
@@ -2632,6 +2738,7 @@ class ExtensionController {
     // Store 与两个 Watcher 必须在同一个同步片段中切换，避免后续异步刷新失败时
     // 留下“新 Store + 旧 Watcher”的混合上下文。
     this.store.setWorkspaceFolder(profile.workspaceFolder);
+    this.service.resetEnvironmentState();
     this.changes = [];
     this.configureLocalWatcher(profile);
     this.aiRequests.configure(profile.workspaceFolder);
@@ -3140,6 +3247,13 @@ function requireLifecyclePath<T extends { path: string }>(
   return matches[0];
 }
 
+function requireSavedMergeFiles(...paths: string[]): void {
+  if (vscode.workspace.textDocuments.some(document => document.isDirty
+    && paths.some(file => sameLocalPath(file, document.uri.fsPath)))) {
+    throw new Error('请先保存本地文件和合并草稿，再继续处理冲突');
+  }
+}
+
 function sameLocalPath(
   left: string | undefined,
   right: string | undefined,
@@ -3179,17 +3293,18 @@ function confirmedOperationResult(
 }
 
 function changeSetApplicationResult(
-  status: DeploymentRecord['status'] | false,
+  result: { deploymentStatus: DeploymentRecord['status']; fieldWarnings?: string[] } | false,
 ): AiInvocationResult {
-  if (status === false) {
+  if (!result) {
     return { status: 'cancelled', message: '用户未确认应用变更集或操作未开始' };
   }
+  const status = result.deploymentStatus;
   if (status === 'succeeded') {
-    return { status: 'succeeded', data: { deploymentStatus: status } };
+    return { status: 'succeeded', data: result };
   }
   return {
     status: status === 'partial' ? 'partial' : 'failed',
-    data: { deploymentStatus: status },
+    data: result,
     message: `变更集应用结果：${status}`,
   };
 }

@@ -26,6 +26,7 @@
     "ecCom"
   ],
   "activationEvents": [
+    "workspaceContains:.ecode-local/environments.json",
     "onCommand:ecode.setup",
     "onLanguage:javascript",
     "onLanguage:javascriptreact",
@@ -58,6 +59,11 @@
       {
         "command": "ecode.pull",
         "title": "Ecode: 全量拉取",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "ecode.pullDirectory",
+        "title": "Ecode: 仅拉取此目录",
         "icon": "$(cloud-download)"
       },
       {
@@ -146,6 +152,10 @@
         "icon": "$(git-pull-request-create)"
       },
       {
+        "command": "ecode.checkChangeSetFields",
+        "title": "Ecode: 检查变更集在当前环境的表单字段"
+      },
+      {
         "command": "ecode.applyChangeSet",
         "title": "Ecode: 应用变更集到当前环境",
         "icon": "$(rocket)"
@@ -206,6 +216,10 @@
     },
     "menus": {
       "commandPalette": [
+        {
+          "command": "ecode.pullDirectory",
+          "when": "false"
+        },
         {
           "command": "ecode.openDiff",
           "when": "false"
@@ -315,6 +329,16 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "ecode.checkChangeSetFields",
+          "when": "view == ecode.workspace && viewItem == ecode.changeSet",
+          "group": "1_review"
+        },
+        {
+          "command": "ecode.pullDirectory",
+          "when": "view == ecode.workspace && viewItem =~ /^ecode[.]lifecycle[.]folder($|[.])/",
+          "group": "1_sync"
+        },
         {
           "command": "ecode.publishResourceFolder",
           "when": "view == ecode.workspace && viewItem == ecode.lifecycle.folder.unreleased",

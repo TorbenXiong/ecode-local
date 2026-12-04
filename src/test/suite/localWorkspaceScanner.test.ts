@@ -69,6 +69,19 @@ suite('Local workspace scanner', () => {
     assert.notStrictEqual((await scanner.scanForStatus(root, roots)).files.get('other.js')?.hash, hash);
   });
 
+  test('reconciles the whole environment on the first watcher event after a directory pull', async () => {
+    fs.mkdirSync(path.join(root, 'app', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'app', 'src', 'a.js'), 'original');
+    fs.writeFileSync(path.join(root, 'sibling.js'), 'keep');
+    const scanner = new LocalWorkspaceScanner();
+    const roots = new Set<string>();
+    await scanner.scan(root, roots);
+    assert.strictEqual((await scanner.scan(root, roots, 'app')).files.size, 1);
+    fs.writeFileSync(path.join(root, 'app', 'src', 'a.js'), 'changed');
+    const next = await scanner.scanForStatus(root, roots, new Set(['app/src/a.js']));
+    assert.deepStrictEqual([...next.files.keys()].sort(), ['app/src/a.js', 'sibling.js']);
+  });
+
   test('reconciles a directory rename, resource-root changes and absent parent directories', async () => {
     const scanner = new LocalWorkspaceScanner();
     const folder = path.join(root, 'before');

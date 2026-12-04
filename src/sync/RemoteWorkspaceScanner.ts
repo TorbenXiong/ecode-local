@@ -78,22 +78,28 @@ export class RemoteWorkspaceScanner {
     api: FileApi,
     onProgress: (message: string) => void,
     cancellation?: CancellationLike,
+    directory?: string,
   ): Promise<RemoteScan> {
     const index = await this.listIndex(api, cancellation, onProgress);
+    if (directory && (!index.directories.has(directory)
+      || [...index.ambiguousDirectories].some(root => isPathAtOrBelow(directory, root)))) {
+      throw new Error(`远端目录不存在或存在歧义，请刷新源码目录：${directory}`);
+    }
     const stagingRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ecode-resource-scan-'));
-    const entries = index.files;
+    const entries = [...index.files.values()].filter(entry =>
+      !directory || isPathAtOrBelow(entry.path, directory));
     const unsupported: SyncChange[] = [
       ...index.pathCollisions,
       ...index.unsupportedPaths,
     ];
     const errors: string[] = [];
     const readFailures: RemoteReadFailure[] = [];
-    const total = entries.size;
+    const total = entries.length;
     let completed = 0;
     onProgress(`正在读取远端文件 0/${total}`);
     let contents: Array<RemoteFileContent | undefined>;
     try {
-      contents = await mapConcurrent([...entries.values()], 4, async entry => {
+      contents = await mapConcurrent(entries, 4, async entry => {
         this.throwIfCancelled(cancellation);
         try {
           const preloaded = index.preloadedFiles.get(entry.path);

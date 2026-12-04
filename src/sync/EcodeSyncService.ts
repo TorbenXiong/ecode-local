@@ -5,6 +5,7 @@ import {
   assertNoSymlinkSegments,
   normalizeRemotePath,
   resolveSafeLocalPath,
+  resolveEnvironmentDataRoot,
   resolveEnvironmentSourceRoot,
 } from '../domain/paths';
 import { analyzeFormContexts } from '../domain/formContextAnalyzer';
@@ -14,7 +15,7 @@ import {
   formatUnicodeCodePoint,
 } from '../domain/gbk';
 import { buildLocalChanges, buildSyncPlan } from '../domain/syncPlanner';
-import { hashFileBytes, hashText, serverFingerprint, textByteSize } from '../domain/text';
+import { hashFileBytes, hashText, isSupportedText, serverFingerprint, textByteSize } from '../domain/text';
 import type {
   ConnectionProfile,
   DeploymentFileResult,
@@ -36,7 +37,7 @@ import type {
   SyncPlan,
 } from '../domain/types';
 import type { WorkspaceStore } from '../storage/WorkspaceStore';
-import { copyFileAtomic } from '../storage/AtomicFileStore';
+import { copyFileAtomic, writeTextAtomic } from '../storage/AtomicFileStore';
 import { EcodeCompiler } from './EcodeCompiler';
 import {
   SessionExpiredError,
@@ -81,6 +82,11 @@ const REMOTE_VERIFICATION_RETRY_DELAYS_MS = [250, 750, 1500];
 export class EcodeSyncService {
   private lastPlan: SyncPlan | undefined;
   private lastRemoteFiles = new Map<string, RemoteFileContent>();
+
+  resetEnvironmentState(): void {
+    this.lastPlan = undefined;
+    this.lastRemoteFiles.clear();
+  }
 
   constructor(
     private readonly store: WorkspaceStore,
@@ -705,14 +711,21 @@ export class EcodeSyncService {
   async pull(
     onProgress: (message: string) => void,
     cancellation?: CancellationLike,
+    directory?: string,
   ): Promise<SyncOperationResult> {
     const context = await this.loadContext();
+    if (directory !== undefined) {
+      normalizeRemotePath(directory);
+      if (!isManifestInitialized(context.manifest)) {
+        throw new Error('按目录拉取前请先执行全量拉取');
+      }
+    }
     const formMetadataCache = await this.store.loadFormMetadataCache(context.fingerprint, context.syncRoot);
     await fs.mkdir(context.syncRoot, { recursive: true });
 
     onProgress('正在验证连接...');
     const remote = await this.withAuthentication(context.profile, api =>
-      this.remoteScanner.scan(api, onProgress, cancellation),
+      this.remoteScanner.scan(api, onProgress, cancellation, directory),
     );
     await this.saveRemoteCatalog(context.syncRoot, context.fingerprint, remote);
     try {
@@ -725,7 +738,7 @@ export class EcodeSyncService {
     }
 
     onProgress('正在扫描本地文件...');
-    const local = await this.localScanner.scan(context.syncRoot, remote.resourceRoots);
+    const local = await this.localScanner.scan(context.syncRoot, remote.resourceRoots, directory);
     onProgress('正在计算同步计划...');
     const plan = buildSyncPlan(
       context.manifest,
@@ -733,6 +746,7 @@ export class EcodeSyncService {
       remote.files,
       [...remote.unsupported, ...local.unsupported],
       remote.presentPaths,
+      directory,
     );
     const result = emptyResult();
     result.failed += remote.errors.length;
@@ -894,21 +908,35 @@ export class EcodeSyncService {
           formMetadataCache,
           remote,
           api,
+          directory,
         ),
       );
     } catch (error: unknown) {
       this.output.warn(`表单元数据缓存更新失败，不影响源码拉取: ${errorMessage(error)}`);
     }
-    this.lastRemoteFiles = remote.files;
-
-    const refreshedLocal = await this.localScanner.scan(context.syncRoot, remote.resourceRoots);
-    this.lastPlan = buildSyncPlan(
+    const refreshedLocal = await this.localScanner.scan(context.syncRoot, remote.resourceRoots, directory);
+    const nextPlan = buildSyncPlan(
       context.manifest,
       refreshedLocal.files,
       remote.files,
       [...remote.unsupported, ...refreshedLocal.unsupported],
       remote.presentPaths,
+      directory,
     );
+    if (directory) {
+      const outside = (item: SyncChange): boolean => !isPathAtOrBelow(item.path, directory);
+      for (const [p, file] of this.lastRemoteFiles) {
+        if (!isPathAtOrBelow(p, directory)) {
+          remote.files.set(p, file);
+        }
+      }
+      nextPlan.changes.push(...(this.lastPlan?.changes.filter(outside) ?? []));
+      nextPlan.changes.sort((a, b) => a.path.localeCompare(b.path));
+      nextPlan.executable.push(...(this.lastPlan?.executable.filter(outside) ?? []));
+      nextPlan.blocked.push(...(this.lastPlan?.blocked.filter(outside) ?? []));
+    }
+    this.lastRemoteFiles = remote.files;
+    this.lastPlan = nextPlan;
     result.success = result.failed === 0;
     return result;
     } finally {
@@ -938,6 +966,23 @@ export class EcodeSyncService {
     }));
     const pushConflicts = new Map<string, SyncChange>();
     const result = emptyResult();
+    const compiledSources = new Map<string, string>();
+    for (const remotePath of selectedPaths) {
+      this.throwIfCancelled(cancellation);
+      const file = local.files.get(remotePath);
+      if (file?.kind === 'text') {
+        try {
+          compiledSources.set(remotePath, this.compiler.compile(remotePath, file.content));
+        } catch (error: unknown) {
+          result.errors.push(errorMessage(error));
+        }
+      }
+    }
+    if (result.errors.length > 0) {
+      result.success = false;
+      result.failed = result.errors.length;
+      return result;
+    }
     let remoteIndex = await this.withAuthentication(context.profile, api =>
       this.remoteScanner.listIndex(
         api,
@@ -1136,7 +1181,7 @@ export class EcodeSyncService {
             result.pushed++;
             return;
           }
-          const compiledContent = this.compiler.compile(remotePath, localFile.content);
+          const compiledContent = compiledSources.get(remotePath)!;
           let existing = remoteIndex.files.get(remotePath);
           if (change.status === 'localAdded' && existing) {
             const latest = await this.remoteScanner.readFile(api, existing);
@@ -1424,6 +1469,105 @@ export class EcodeSyncService {
     }
   }
 
+  private async textMergeContext(remotePath: string) {
+    const context = await this.loadContext();
+    const { syncRoot, profile, manifest } = context;
+    const localPath = resolveSafeLocalPath(syncRoot, remotePath);
+    assertNoSymlinkSegments(syncRoot, localPath);
+    const baseline = manifest.files[remotePath];
+    const conflict = await this.store.loadConflict(syncRoot, remotePath);
+    if (!baseline || baseline.kind === 'resource' || conflict?.reason !== 'bothModified'
+      || conflict.kind === 'resource' || conflict.remoteDeleted || conflict.remoteContent === undefined
+      || hashText(conflict.remoteContent) !== conflict.remoteHash) {
+      throw new Error('三方合并仅适用于本地与远端均已修改的文本冲突，请刷新变更');
+    }
+    const local = await this.localScanner.readFileIfExists(localPath, remotePath);
+    if (local?.kind !== 'text') {
+      throw new Error('本地文本文件已变化，请刷新变更');
+    }
+    const key = hashText(JSON.stringify([context.fingerprint, remotePath, baseline.baselineHash,
+      local.hash, conflict.remoteId, conflict.remoteHash]));
+    const directory = path.join(resolveEnvironmentDataRoot(profile.workspaceFolder, profile.environmentDirectory),
+      'merges', key);
+    const ext = path.posix.extname(remotePath);
+    const paths = {
+      base: path.join(directory, 'base' + ext),
+      local: path.join(directory, 'local' + ext),
+      remote: path.join(directory, 'remote' + ext),
+      result: path.join(directory, 'result' + ext),
+    };
+    for (const file of Object.values(paths)) {
+      assertNoSymlinkSegments(profile.workspaceFolder, file);
+    }
+    return { context, baseline, conflict, local, localPath, paths };
+  }
+
+  async prepareTextMerge(remotePath: string) {
+    const { context, baseline, conflict, local, paths } = await this.textMergeContext(remotePath);
+    const base = await this.store.readSnapshot(context.syncRoot, baseline.snapshotKey);
+    if (hashText(base) !== baseline.baselineHash) {
+      throw new Error('基线快照校验失败，请重新检查冲突');
+    }
+    await Promise.all([
+      writeTextAtomic(paths.base, base),
+      writeTextAtomic(paths.local, local.content),
+      writeTextAtomic(paths.remote, conflict.remoteContent!),
+    ]);
+    // 合并标记使 VS Code 首次打开时从三个输入计算结果；重开保留已保存的草稿。
+    try {
+      await fs.writeFile(paths.result,
+        `<<<<<<< 本地\n${local.content}\n=======\n${conflict.remoteContent}\n>>>>>>> 远端\n`,
+        { flag: 'wx' });
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw error;
+      }
+    }
+    return paths;
+  }
+
+  async applyTextMerge(remotePath: string, requireSaved: (...files: string[]) => void): Promise<void> {
+    const { context, conflict, local, localPath, paths } = await this.textMergeContext(remotePath);
+    requireSaved(localPath, paths.result);
+    let merged: string;
+    try {
+      merged = new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(paths.result));
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      throw new Error('当前版本没有合并草稿，请重新打开三方合并');
+    }
+    if (!isSupportedText(merged) || /^(?:<{7}|>{7})(?: |$)/m.test(merged)) {
+      throw new Error('合并草稿含有冲突标记或非文本内容，请完成合并后再应用');
+    }
+    const { latest } = await this.requireCurrentConflict(context.profile, context.syncRoot, remotePath);
+    try {
+      if (latest.entry.kind !== 'text' || latest.hash !== conflict.remoteHash) {
+        throw new Error('远端已变化，请重新打开三方合并');
+      }
+      await this.store.saveRecovery(context.syncRoot, remotePath, local.content);
+      assertNoSymlinkSegments(context.syncRoot, localPath);
+      assertNoSymlinkSegments(context.profile.workspaceFolder, paths.result);
+      const currentDraft = new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(paths.result));
+      if (currentDraft !== merged) {
+        throw new Error('复核期间草稿已重新保存，请再次应用');
+      }
+      const current = await this.localScanner.readFileIfExists(localPath, remotePath);
+      requireSaved(localPath, paths.result);
+      if (current?.hash !== local.hash) {
+        throw new Error('本地文件已变化，请重新打开三方合并');
+      }
+      await writeTextAtomic(localPath, merged);
+      await this.setBaseline(context.syncRoot, context.manifest, latest);
+      await this.store.saveManifest(context.manifest);
+      await this.store.deleteConflict(context.syncRoot, remotePath);
+      await this.refreshLocalChanges();
+    } finally {
+      await this.cleanupRemoteStaging(latest);
+    }
+  }
+
   async markMerged(remotePath: string): Promise<void> {
     const context = await this.loadContext();
     const { latest } = await this.requireCurrentConflict(
@@ -1570,13 +1714,7 @@ export class EcodeSyncService {
     );
     const fingerprint = serverFingerprint(profile.serverUrl, profile.username);
     const manifest = await this.store.loadManifest(fingerprint, syncRoot);
-    const appMetadata = await this.store.loadAppMetadata(syncRoot);
-    const resourceRoots = new Set(
-      appMetadata?.serverFingerprint === fingerprint
-        && path.resolve(appMetadata.syncRoot) === path.resolve(syncRoot)
-        ? appMetadata.apps.flatMap(app => app.resourceRoots)
-        : [],
-    );
+    const resourceRoots = await this.getResourceRoots(syncRoot, fingerprint);
     return {
       profile,
       syncRoot,
@@ -1584,6 +1722,16 @@ export class EcodeSyncService {
       resourceRoots,
       fingerprint,
     };
+  }
+
+  async getResourceRoots(syncRoot: string, fingerprint: string): Promise<Set<string>> {
+    const appMetadata = await this.store.loadAppMetadata(syncRoot);
+    return new Set(
+      appMetadata?.serverFingerprint === fingerprint
+        && path.resolve(appMetadata.syncRoot) === path.resolve(syncRoot)
+        ? appMetadata.apps.flatMap(app => app.resourceRoots)
+        : [],
+    );
   }
 
   private async verifyReleaseArtifact(
@@ -2491,10 +2639,11 @@ export class EcodeSyncService {
     cache: FormMetadataCache,
     remote: RemoteScan,
     api: FileApi,
+    directory?: string,
   ): Promise<void> {
     const nextFiles = { ...cache.files };
     for (const cachedPath of Object.keys(nextFiles)) {
-      if (!remote.presentPaths.has(cachedPath)) {
+      if ((!directory || isPathAtOrBelow(cachedPath, directory)) && !remote.presentPaths.has(cachedPath)) {
         delete nextFiles[cachedPath];
       }
     }

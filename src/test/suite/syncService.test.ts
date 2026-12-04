@@ -1282,6 +1282,60 @@ suite('Ecode sync service', () => {
     assert.strictEqual(files.some(file => file.name === 'unsafe.js'), false);
   });
 
+  test('checks the whole selected batch before any remote operation', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const dir = path.join(root, 'ecode', 'Type');
+    fs.writeFileSync(path.join(dir, 'a.js'), 'const edited = 1;');
+    fs.writeFileSync(path.join(dir, 'new.js'), 'const added = 2;');
+    fs.writeFileSync(path.join(dir, 'broken.jsx'), 'const element = <div;');
+    const before = rootTreeRequests;
+    const baseline = harness.store.manifest.files['Type/a.js'].baselineHash;
+
+    const result = await harness.service.pushSelected(
+      ['Type/a.js', 'Type/new.js', 'Type/broken.jsx'], () => undefined,
+    );
+    assert.strictEqual(result.success, false);
+    assert.strictEqual(result.pushed, 0);
+    assert.match(result.errors.join('\n'), /Type\/broken\.jsx/);
+    assert.strictEqual(rootTreeRequests, before);
+    assert.strictEqual(updateFileRequests, 0);
+    assert.strictEqual(files.length, 1);
+    assert.strictEqual(files[0].content, 'const remote = true;\n');
+    assert.strictEqual(harness.store.manifest.files['Type/a.js'].baselineHash, baseline);
+
+    const retry = await harness.service.pushSelected(['Type/a.js', 'Type/new.js'], () => undefined);
+    assert.strictEqual(retry.success, true);
+    assert.strictEqual(retry.pushed, 2);
+  });
+
+  test('directory pull isolates sibling content, deletion, and baseline', async () => {
+    const harness = createHarness(root, baseUrl);
+    folders.push({ id: 'app', name: 'App', parentId: 'type-1' },
+      { id: 'app2', name: 'App2', parentId: 'type-1' });
+    files.push({ id: 'b', parentId: 'app', name: 'b.js', content: '1' },
+      { id: 'c', parentId: 'app2', name: 'c.js', content: '2' });
+    await harness.service.pull(() => undefined);
+    const sibling = harness.store.manifest.files['Type/App2/c.js'];
+    const originalSibling = { ...sibling };
+    files.splice(files.findIndex(f => f.id === 'c'), 1);
+    files.find(f => f.id === 'b')!.content = '3';
+    files[0].status = 500;
+    const result = await harness.service.pull(() => undefined, undefined, 'Type/App');
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(result.pulled, 1);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'ecode/Type/App/b.js'), 'utf8'), '3');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'ecode/Type/App2/c.js'), 'utf8'), '2');
+    assert.deepStrictEqual(harness.store.manifest.files['Type/App2/c.js'], originalSibling);
+    files.splice(files.findIndex(f => f.id === 'b'), 1);
+    const deletion = await harness.service.pull(() => undefined, undefined, 'Type/App');
+    assert.strictEqual(deletion.deletedLocal, 1);
+    await assert.rejects(harness.service.pull(() => undefined, undefined, '../outside'), /穿越/);
+    await assert.rejects(harness.service.pull(() => undefined, undefined, 'Type/Missing'), /不存在/);
+    harness.store.manifest.updatedAt = new Date(0).toISOString();
+    await assert.rejects(harness.service.pull(() => undefined, undefined, 'Type/App'), /全量拉取/);
+  });
+
   test('blocks a GBK-incompatible change set before target preflight requests', async () => {
     const content = `const icon = '${String.fromCodePoint(0x1f600)}';\n`;
     const artifact: ReleaseArtifact = {
@@ -1821,6 +1875,52 @@ suite('Ecode sync service', () => {
       (await harness.service.refreshLocalChanges()).find(change => change.path === 'Type/a.js')?.status,
       'conflict',
     );
+  });
+
+  test('merges from immutable inputs, preserves a draft on reopen, and applies only locally', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const file = 'Type/a.js';
+    const local = path.join(root, 'ecode', file);
+    fs.writeFileSync(local, 'local');
+    files[0].content = 'remote';
+    await harness.service.pull(() => undefined);
+    const draft = await harness.service.prepareTextMerge(file);
+    assert.strictEqual(fs.readFileSync(draft.base, 'utf8'), 'const remote = true;\n');
+    assert.strictEqual(fs.readFileSync(draft.local, 'utf8'), 'local');
+    assert.strictEqual(fs.readFileSync(draft.remote, 'utf8'), 'remote');
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /冲突标记/);
+    fs.writeFileSync(draft.result, 'merged');
+    assert.deepStrictEqual(await harness.service.prepareTextMerge(file), draft);
+    assert.strictEqual(fs.readFileSync(draft.result, 'utf8'), 'merged');
+    await assert.rejects(harness.service.applyTextMerge(file, () => { throw new Error('未保存'); }), /未保存/);
+    fs.writeFileSync(local, 'new local');
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /没有合并草稿/);
+    fs.writeFileSync(local, 'local');
+    await harness.service.applyTextMerge(file, () => undefined);
+    assert.strictEqual(fs.readFileSync(local, 'utf8'), 'merged');
+    assert.strictEqual(files[0].content, 'remote');
+    assert.strictEqual(updateFileRequests, 0);
+    assert.strictEqual(harness.store.manifest.files[file].baselineHash, hashText('remote'));
+    assert.strictEqual(harness.store.conflicts.has(file), false);
+    assert.strictEqual(harness.store.recoveries.at(-1)?.content, 'local');
+  });
+
+  test('rejects the saved merge when remote changes again', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const file = 'Type/a.js';
+    const local = path.join(root, 'ecode', file);
+    fs.writeFileSync(local, 'local');
+    files[0].content = 'first';
+    await harness.service.pull(() => undefined);
+    const draft = await harness.service.prepareTextMerge(file);
+    fs.writeFileSync(draft.result, 'merged');
+    files[0].content = 'second';
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /再次变化/);
+    assert.strictEqual(fs.readFileSync(local, 'utf8'), 'local');
+    assert.strictEqual(harness.store.conflicts.get(file)?.remoteHash, hashText('second'));
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /没有合并草稿/);
   });
 
   test('keeps successful push baselines when a later selected upload fails', async () => {
