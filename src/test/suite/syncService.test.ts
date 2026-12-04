@@ -766,6 +766,28 @@ suite('Ecode sync service', () => {
     assert.ok(progress.some(message => message.includes('读取远端')));
   });
 
+  test('retains other changes and identifies unreadable remote paths during refresh', async () => {
+    files.push({ id: 'file-2', name: 'broken.js', content: 'original' });
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    files[0].content = 'edited remotely';
+    files[1].status = 500;
+
+    const result = await harness.service.refreshChangesWithDiagnostics(() => undefined);
+
+    assert.strictEqual(result.hasSyncBaseline, true);
+    assert.deepStrictEqual(result.changes.map(item => [item.path, item.status]), [
+      ['Type/a.js', 'remoteModified'],
+    ]);
+    assert.deepStrictEqual(result.readFailures.map(item => item.path), ['Type/broken.js']);
+    assert.match(result.readFailures[0].message, /HTTP 500/);
+    assert.strictEqual(fs.readFileSync(path.join(root, 'ecode', 'Type', 'broken.js'), 'utf8'), 'original');
+    files[1].status = undefined;
+    assert.deepStrictEqual(
+      (await harness.service.refreshChangesWithDiagnostics(() => undefined)).readFailures, [],
+    );
+  });
+
   test('reconnects once when Ecode reports session error 002', async () => {
     expiredTreeResponses = 1;
     const harness = createHarness(root, baseUrl);

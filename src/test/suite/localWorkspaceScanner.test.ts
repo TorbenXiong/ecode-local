@@ -44,6 +44,48 @@ suite('Local workspace scanner', () => {
     assert.strictEqual(missing, undefined);
   });
 
+  test('updates additions, edits, unsupported files and deletions without rereading unrelated files', async () => {
+    const scanner = new LocalWorkspaceScanner();
+    const roots = new Set<string>();
+    const other = path.join(root, 'other.js');
+    const target = path.join(root, 'work.css');
+    fs.writeFileSync(other, 'initial');
+    // A full synchronization scan seeds the same status cache as activation.
+    const first = await scanner.scan(root, roots);
+    const hash = first.files.get('other.js')?.hash;
+    fs.writeFileSync(other, 'changed separately');
+
+    const paths = new Set(['work.css']);
+    fs.writeFileSync(target, 'body {}');
+    const added = await scanner.scanForStatus(root, roots, paths);
+    assert.ok(added.files.has('work.css'));
+    assert.strictEqual(added.files.get('other.js')?.hash, hash);
+    fs.writeFileSync(target, Buffer.from([0xff]));
+    const unsupported = await scanner.scanForStatus(root, roots, paths);
+    assert.ok(!unsupported.files.has('work.css'));
+    assert.deepStrictEqual(unsupported.unsupported.map(item => item.path), ['work.css']);
+    fs.unlinkSync(target);
+    assert.deepStrictEqual((await scanner.scanForStatus(root, roots, paths)).unsupported, []);
+    assert.notStrictEqual((await scanner.scanForStatus(root, roots)).files.get('other.js')?.hash, hash);
+  });
+
+  test('reconciles a directory rename, resource-root changes and absent parent directories', async () => {
+    const scanner = new LocalWorkspaceScanner();
+    const folder = path.join(root, 'before');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'file.js'), 'text');
+    await scanner.scanForStatus(root, new Set());
+    fs.renameSync(folder, path.join(root, 'after'));
+    const renamed = await scanner.scanForStatus(root, new Set(), new Set(['before', 'after']));
+    assert.deepStrictEqual([...renamed.files.keys()], ['after/file.js']);
+    const resources = new Set(['after']);
+    const reclassified = await scanner.scanForStatus(root, resources, new Set());
+    assert.strictEqual(reclassified.files.get('after/file.js')?.kind, 'resource');
+    fs.rmSync(path.join(root, 'after'), { recursive: true });
+    const removed = await scanner.scanForStatus(root, resources, new Set(['after/file.js']));
+    assert.strictEqual(removed.files.size, 0);
+  });
+
   test('treats every file below a known resource root as raw bytes', async () => {
     const resourceDirectory = path.join(root, 'App', 'resources');
     fs.mkdirSync(resourceDirectory, { recursive: true });

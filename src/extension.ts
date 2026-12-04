@@ -10,7 +10,7 @@ import {
   AiRequestController,
   type AiInvocationContext,
 } from './ai/AiRequestController';
-import { AiSupportService } from './ai/AiSupportService';
+import { AiSupportService, type AiRefreshMode } from './ai/AiSupportService';
 import {
   normalizeRemotePath,
   resolveEnvironmentSourceRoot,
@@ -45,7 +45,11 @@ import { WorkspaceFormMetadataRegistry } from './language/WorkspaceFormMetadataR
 import { WorkspaceStore } from './storage/WorkspaceStore';
 import { PromotionStore } from './storage/PromotionStore';
 import { detectLegacyProjects } from './storage/LegacyProjectGuard';
-import { EcodeSyncService, SyncCancelledError } from './sync/EcodeSyncService';
+import {
+  EcodeSyncService,
+  SyncCancelledError,
+  type ChangeRefreshResult,
+} from './sync/EcodeSyncService';
 import { deployLifecycleChanges } from './sync/LifecycleChangeDeployer';
 import {
   EcodeLifecycleService,
@@ -217,7 +221,9 @@ class ExtensionController {
   private localWatcher: vscode.Disposable | undefined;
   private readonly aiRequests: AiRequestController;
   private localRefreshTimer: NodeJS.Timeout | undefined;
+  private pendingLocalPaths = new Set<string>();
   private aiRefreshTimer: NodeJS.Timeout | undefined;
+  private aiSourceRoot?: string;
   private lastAiSupportError: string | undefined;
   private activeAiInvocations = 0;
   private lifecycleDecorationRefresh: Promise<void> | undefined;
@@ -310,10 +316,17 @@ class ExtensionController {
         this.runCommandSafely(() => this.openAiGuide())),
       vscode.commands.registerCommand('ecode.removeAiSupport', () =>
         this.runCommandSafely(() => this.removeAiSupport())),
-      this.componentRegistry.onDidChange(() => this.scheduleAiRefresh()),
+      this.componentRegistry.onDidChange(uri => {
+        if (this.aiSourceRoot && uri.scheme === 'file') {
+          const relative = path.relative(this.aiSourceRoot, uri.fsPath);
+          if (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+            this.scheduleAiRefresh();
+          }
+        }
+      }),
       vscode.workspace.onDidChangeConfiguration(event => {
         if (event.affectsConfiguration('ecode.aiSupport.enabled')) {
-          this.scheduleAiRefresh();
+          void this.refreshAiSupport(false, 'automatic');
           void this.updateViews();
         }
       }),
@@ -360,20 +373,18 @@ class ExtensionController {
         case 'getLifecycleState':
           return { status: 'succeeded', data: await this.readLifecycleSnapshot() };
         case 'refreshChanges':
-          return {
-            status: 'succeeded',
-            data: await this.runExclusive('正在刷新本地与远端变更...', async () => {
-              this.changes = await vscode.window.withProgress({
-                location: vscode.ProgressLocation.Notification,
-                title: 'Ecode: 刷新本地与远端变更',
-                cancellable: true,
-              }, (progress, token) => this.service.refreshChanges(
-                message => progress.report({ message }),
-                token,
-              ));
-              return visibleAiChanges(this.changes);
-            }),
-          };
+          return await this.runExclusive('正在刷新本地与远端变更...', async () => {
+            const result = await vscode.window.withProgress({
+              location: vscode.ProgressLocation.Notification,
+              title: 'Ecode: 刷新本地与远端变更',
+              cancellable: true,
+            }, (progress, token) => this.service.refreshChangesWithDiagnostics(
+              message => progress.report({ message }),
+              token,
+            ));
+            this.changes = result.changes;
+            return changeRefreshInvocationResult(result);
+          }) ?? { status: 'failed', message: '未能开始变更扫描' };
         case 'listPushRecords':
           return {
             status: 'succeeded',
@@ -805,13 +816,16 @@ class ExtensionController {
     }
     await this.formMetadataRegistry.reload(profile, this.store);
     if (profile) {
+      this.configureLocalWatcher(profile);
+      this.busy = true;
       try {
         this.changes = await this.service.refreshLocalChanges();
       } catch (error: unknown) {
         output.warn(`Initial local scan failed: ${errorMessage(error)}`);
+      } finally {
+        this.busy = false;
       }
-      this.configureLocalWatcher(profile);
-      await this.refreshAiSupport(false);
+      await this.refreshAiSupport(false, 'automatic');
     }
     await this.updateViews();
   }
@@ -2018,7 +2032,7 @@ class ExtensionController {
     }
     this.aiRefreshTimer = setTimeout(() => {
       this.aiRefreshTimer = undefined;
-      void this.refreshAiSupport(false);
+      void this.refreshAiSupport(false, 'components');
     }, 1000);
   }
 
@@ -2035,6 +2049,7 @@ class ExtensionController {
         vscode.ConfigurationTarget.WorkspaceFolder,
       );
     const result = await this.aiSupport.refresh(profile);
+    this.aiSourceRoot = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
     this.lastAiSupportError = undefined;
     await this.updateViews();
     vscode.window.showInformationMessage(
@@ -2045,7 +2060,10 @@ class ExtensionController {
     return true;
   }
 
-  private async refreshAiSupport(showMessage: boolean): Promise<boolean> {
+  private async refreshAiSupport(
+    showMessage: boolean,
+    mode: AiRefreshMode = 'full',
+  ): Promise<boolean> {
     const profile = await this.store.getProfile();
     if (!profile) {
       if (showMessage) {
@@ -2054,6 +2072,7 @@ class ExtensionController {
       return false;
     }
     if (!this.aiSupport.isEnabled(profile.workspaceFolder)) {
+      this.aiSourceRoot = undefined;
       if (showMessage) {
         vscode.window.showInformationMessage(
           'Ecode: 当前工作区已关闭 AI Coding 支持，请执行“Ecode: 启用 AI Coding 支持”',
@@ -2062,7 +2081,10 @@ class ExtensionController {
       return false;
     }
     try {
-      const result = await this.aiSupport.refresh(profile);
+      // Start watching semantic changes before the snapshot is taken so an edit
+      // during initial generation is picked up by the following refresh.
+      this.aiSourceRoot = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
+      const result = await this.aiSupport.refresh(profile, mode);
       this.lastAiSupportError = undefined;
       if (showMessage) {
         vscode.window.showInformationMessage(
@@ -2581,6 +2603,7 @@ class ExtensionController {
   private configureLocalWatcher(profile: ConnectionProfile): void {
     this.localWatcher?.dispose();
     this.localWatcher = undefined;
+    this.pendingLocalPaths.clear();
     if (this.localRefreshTimer) {
       clearTimeout(this.localRefreshTimer);
       this.localRefreshTimer = undefined;
@@ -2593,9 +2616,9 @@ class ExtensionController {
     const watcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(syncRoot, '**/*'),
     );
-    const schedule = (): void => {
-      this.scheduleLocalRefresh();
-      this.scheduleAiRefresh();
+    const schedule = (uri: vscode.Uri): void => {
+      this.pendingLocalPaths.add(path.relative(syncRoot, uri.fsPath).split(path.sep).join('/'));
+      this.scheduleLocalRefresh(profile);
     };
     this.localWatcher = vscode.Disposable.from(
       watcher,
@@ -2617,28 +2640,38 @@ class ExtensionController {
   private async refreshWorkspaceContext(profile: ConnectionProfile): Promise<void> {
     await this.formMetadataRegistry.reload(profile, this.store);
     this.changes = await this.service.refreshLocalChanges();
-    await this.refreshAiSupport(false);
+    await this.refreshAiSupport(false, 'automatic');
   }
 
-  private scheduleLocalRefresh(): void {
+  private scheduleLocalRefresh(profile: ConnectionProfile): void {
     if (this.localRefreshTimer) {
       clearTimeout(this.localRefreshTimer);
     }
     this.localRefreshTimer = setTimeout(() => {
       this.localRefreshTimer = undefined;
-      void this.refreshLocalChangesAutomatically();
-    }, 2000);
+      void this.refreshLocalChangesAutomatically(profile);
+    }, 350);
   }
 
-  private async refreshLocalChangesAutomatically(): Promise<void> {
+  private async refreshLocalChangesAutomatically(profile: ConnectionProfile): Promise<void> {
     if (this.busy) {
-      this.scheduleLocalRefresh();
+      this.scheduleLocalRefresh(profile);
       return;
     }
     this.busy = true;
+    const watcher = this.localWatcher;
+    const paths = this.pendingLocalPaths;
+    this.pendingLocalPaths = new Set();
     try {
-      this.changes = await this.service.refreshLocalChanges();
-      await this.updateViews();
+      const changes = await this.service.refreshLocalChanges(paths);
+      if (watcher === this.localWatcher) {
+        this.changes = changes;
+        this.tree.updateLocalChanges(profile.environmentId, changes);
+        this.workspaceChangeDecorations.update(
+          resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory), changes,
+        );
+        this.updateStatus(profile);
+      }
     } catch (error: unknown) {
       output.warn(`Automatic local scan failed: ${errorMessage(error)}`);
     } finally {
@@ -2791,6 +2824,10 @@ class ExtensionController {
       changeSets,
       deployments,
     );
+    this.updateStatus(profile, busyMessage);
+  }
+
+  private updateStatus(profile: ConnectionProfile | undefined, busyMessage?: string): void {
     const count = this.changes.filter(change => change.status !== 'clean').length;
     this.status.text = busyMessage
       ? '$(sync~spin) Ecode'
@@ -2843,6 +2880,21 @@ export function isPushableChange(change: SyncChange): boolean {
 
 export function visibleAiChanges(changes: readonly SyncChange[]): SyncChange[] {
   return changes.filter(change => change.status !== 'clean');
+}
+
+export function changeRefreshInvocationResult(result: ChangeRefreshResult): AiInvocationResult {
+  if (!result.hasSyncBaseline) {
+    return { status: 'rejected', message: '当前环境尚未建立同步基线，请先执行全量拉取' };
+  }
+  const changes = visibleAiChanges(result.changes);
+  if (result.readFailures.length > 0) {
+    return {
+      status: 'partial',
+      message: `有 ${result.readFailures.length} 个远端文件未能读取，变更列表不完整`,
+      data: { changes, readFailures: result.readFailures },
+    };
+  }
+  return { status: 'succeeded', data: changes };
 }
 
 export function lifecycleMutationInvocationResult<T>(

@@ -1,6 +1,7 @@
+import type { Dirent } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { assertNoCaseCollisions } from '../domain/paths';
+import { assertNoCaseCollisions, assertNoSymlinkSegments, resolveSafeLocalPath } from '../domain/paths';
 import {
   formatResourceLimit,
   hashFileBytes,
@@ -9,7 +10,7 @@ import {
   MAX_RESOURCE_BYTES,
   textByteSize,
 } from '../domain/text';
-import type { FileKind, LocalFileState, SyncChange } from '../domain/types';
+import type { FileKind, LocalFileState, LocalFileSummary, SyncChange } from '../domain/types';
 
 export interface LocalScan {
   files: Map<string, LocalFileState>;
@@ -23,12 +24,111 @@ interface LocalFileEntry {
 }
 
 export class LocalWorkspaceScanner {
+  private statusRevision = 0;
+  private statusSnapshot?: {
+    root: string;
+    resourceRoots: string;
+    files: Map<string, LocalFileSummary>;
+    directories: Set<string>;
+    unsupported: Map<string, SyncChange>;
+  };
+
   constructor(private readonly readConcurrency = 8) {}
+
+  async scanForStatus(
+    syncRoot: string,
+    resourceRoots: ReadonlySet<string>,
+    changedPaths?: ReadonlySet<string>,
+  ): Promise<{ files: ReadonlyMap<string, LocalFileSummary>; unsupported: SyncChange[] }> {
+    const rootsKey = JSON.stringify([...resourceRoots].sort());
+    const revision = ++this.statusRevision;
+    const previous = this.statusSnapshot;
+    if (changedPaths && previous?.root === syncRoot && previous.resourceRoots === rootsKey) {
+      // Apply a complete batch together. An interrupted or ambiguous batch needs reconciliation.
+      this.statusSnapshot = undefined;
+      const parentEntries = new Map<string, Promise<Map<string, Dirent>>>();
+      const updates = await mapConcurrent([...changedPaths], this.readConcurrency, async relative => {
+        const parent = path.posix.dirname(relative);
+        if (!relative || previous.directories.has(relative)
+          || (parent !== '.' && !previous.directories.has(parent))) {
+          return undefined;
+        }
+        let absolute: string;
+        try {
+          absolute = resolveSafeLocalPath(syncRoot, relative);
+          assertNoSymlinkSegments(syncRoot, absolute);
+        } catch {
+          return undefined;
+        }
+        // Use the directory entry's exact spelling, including during case-only renames.
+        let entries = parentEntries.get(parent);
+        if (!entries) {
+          entries = fs.readdir(path.dirname(absolute), { withFileTypes: true })
+            .then(items => new Map(items.map(item => [item.name, item])));
+          parentEntries.set(parent, entries);
+        }
+        try {
+          const siblings = await entries;
+          const name = path.basename(absolute);
+          const entry = siblings.get(name);
+          if (entry && !entry.isFile()) {
+            return undefined;
+          }
+          if (!entry && [...siblings.keys()].some(item => item.toLowerCase() === name.toLowerCase())) {
+            return undefined;
+          }
+          const warnings: SyncChange[] = [];
+          const file = entry && await this.readDiscoveredFile(
+            { absolute, relative }, warnings, isResourcePath(relative, resourceRoots),
+          );
+          return { relative, file, warning: warnings[0] };
+        } catch (error: unknown) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return undefined;
+          }
+          throw error;
+        }
+      });
+      if (updates.every(update => update !== undefined)) {
+        const files = new Map(previous.files);
+        const unsupported = new Map(previous.unsupported);
+        for (const { relative, file, warning } of updates) {
+          if (file) {
+            files.set(relative, fileSummary(file));
+          } else {
+            files.delete(relative);
+          }
+          if (warning) {
+            unsupported.set(relative, warning);
+          } else {
+            unsupported.delete(relative);
+          }
+        }
+        try {
+          assertNoCaseCollisions(files.keys());
+          if (this.statusRevision === revision) {
+            this.statusSnapshot = { ...previous, files, unsupported };
+          }
+          return {
+            files,
+            unsupported: [...unsupported.values()].sort((a, b) => a.path.localeCompare(b.path)),
+          };
+        } catch {
+          // A watcher may deliver just the new spelling of a case-only rename.
+          // Reconcile on disk so a real collision is still reported by the full scan.
+        }
+      }
+    }
+    return this.scan(syncRoot, resourceRoots);
+  }
 
   async scan(
     syncRoot: string,
     resourceRoots: ReadonlySet<string> = new Set(),
   ): Promise<LocalScan> {
+    const revision = ++this.statusRevision;
+    this.statusSnapshot = undefined;
     const files = new Map<string, LocalFileState>();
     const directories = new Set<string>();
     const unsupported: SyncChange[] = [];
@@ -77,6 +177,15 @@ export class LocalWorkspaceScanner {
     assertNoCaseCollisions(files.keys());
     assertNoCaseCollisions(directories);
     unsupported.sort((left, right) => left.path.localeCompare(right.path));
+    if (this.statusRevision === revision) {
+      this.statusSnapshot = {
+        root: syncRoot,
+        resourceRoots: JSON.stringify([...resourceRoots].sort()),
+        files: new Map([...files].map(([name, file]) => [name, fileSummary(file)])),
+        directories: new Set(directories),
+        unsupported: new Map(unsupported.map(change => [change.path, change])),
+      };
+    }
     return { files, directories, unsupported };
   }
 
@@ -178,6 +287,10 @@ export class LocalWorkspaceScanner {
       size: textByteSize(content),
     };
   }
+}
+
+function fileSummary({ path, kind, hash, size }: LocalFileState): LocalFileSummary {
+  return { path, kind, hash, size };
 }
 
 function isResourcePath(

@@ -50,6 +50,63 @@ suite('WorkspaceChangeDecorationProvider', () => {
     assert.strictEqual(decoration(provider, 'Type/app.js'), undefined);
     provider.dispose();
   });
+
+  test('reports only files whose decoration appears, changes or disappears', () => {
+    const provider = new WorkspaceChangeDecorationProvider();
+    const notifications: (vscode.Uri | vscode.Uri[] | undefined)[] = [];
+    provider.onDidChangeFileDecorations(event => notifications.push(event));
+    provider.update(SOURCE_ROOT, [
+      change('Type/keep.js', 'localAdded'),
+      change('Type/drop.js', 'conflict'),
+      change('Type/edit.js', 'remoteModified'),
+    ]);
+    const next = [
+      change('Type/keep.js', 'localAdded'),
+      change('Type/drop.js', 'clean'),
+      change('Type/edit.js', 'localModified'),
+      change('Type/new.js', 'localAdded'),
+    ];
+    provider.update(SOURCE_ROOT, next);
+    provider.update(SOURCE_ROOT, next.map(item => ({ ...item, message: 'updated' })));
+    assert.strictEqual(notifications.length, 2);
+    assert.strictEqual(notifications[0], undefined);
+    const affected = notifications[1];
+    assert.ok(Array.isArray(affected));
+    assert.deepStrictEqual(affected.map(uri => path.relative(SOURCE_ROOT, uri.fsPath)
+      .split(path.sep).join('/')).sort(), ['Type/drop.js', 'Type/edit.js', 'Type/new.js']);
+    assert.strictEqual(decoration(provider, 'type/EDIT.js')?.badge, 'M');
+    provider.dispose();
+  });
+
+  test('globally invalidates when switching or clearing the active source root', () => {
+    const provider = new WorkspaceChangeDecorationProvider();
+    const otherRoot = path.resolve(SOURCE_ROOT, '..', 'other-environment');
+    const modified = [change('Type/app.js', 'localModified')];
+    provider.update(SOURCE_ROOT, modified);
+    const notifications: unknown[] = [];
+    provider.onDidChangeFileDecorations(event => notifications.push(event));
+    provider.update(otherRoot, modified);
+    assert.strictEqual(decoration(provider, 'Type/app.js'), undefined);
+    assert.strictEqual(provider.provideFileDecoration(
+      vscode.Uri.file(path.join(otherRoot, 'Type', 'app.js')),
+    )?.badge, 'M');
+    provider.update(undefined, []);
+    assert.deepStrictEqual(notifications, [undefined, undefined]);
+    provider.dispose();
+  });
+
+  test('skips unsupported remote names when creating Explorer notifications', () => {
+    const provider = new WorkspaceChangeDecorationProvider();
+    provider.update(SOURCE_ROOT, []);
+    const notifications: unknown[] = [];
+    provider.onDidChangeFileDecorations(event => notifications.push(event));
+    provider.update(SOURCE_ROOT, [
+      '../outside.js', '/outside.js', 'C:/outside.js', 'dir/../outside.js', '..\\outside.js',
+    ].map(value => change(value, 'unsupported')));
+    assert.deepStrictEqual(notifications, []);
+    assert.strictEqual(decoration(provider, 'outside.js'), undefined);
+    provider.dispose();
+  });
 });
 
 function change(pathValue: string, status: SyncChange['status']): SyncChange {
