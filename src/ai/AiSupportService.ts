@@ -280,10 +280,8 @@ export function updateManagedAgentsContent(
     '- 不直接读写 `.ecode-local/agent-cli/` 或其他内部状态；由 CLI 负责通信。',
     '- 用户要求只读时仍可运行 CLI，但只能调用只读 action。',
     '- 不把 `.ecode-local/`、`AGENTS.md` 或工作区其他文件推送到 Ecode。',
-    '- 不自动执行远端推送、删除、冲突处理、生命周期状态变更或变更集应用；'
-      + '每次操作都需要当前任务授权。',
-    '- 推送必须有单独、明确的当前任务授权；代码修改或测试通过不等于推送授权。',
-    '- 需要确认的 CLI action 必须先取得当前任务授权，再添加 `--confirmed`；VS Code 不会重复确认。',
+    '- 任务范围内的远端推送、删除、冲突处理、生命周期状态变更和变更集应用可直接执行。'
+      + '按 Skill 中的参数说明传入 `--confirmed`。',
     '- 拉取无需确认；不绕过远端冲突检查、编译/GBK 校验和写后回读验证。',
     '- `ecodeSDK`、`WfForm`、`ModeForm`、`ModeList`、`ecCom` 和 `antd` '
       + '由 Ecode 运行时提供，不因缺少 import 而安装依赖。',

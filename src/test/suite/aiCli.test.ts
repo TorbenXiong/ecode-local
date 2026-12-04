@@ -44,6 +44,7 @@ suite('Ecode Agent CLI', () => {
     const result = await process_.completion;
     assert.strictEqual(result.code, 0);
     assert.match(result.stdout, /Ecode Local 通用 Agent CLI/);
+    assert.doesNotMatch(result.stdout, /先取得用户明确授权/);
     for (const action of [
       'getState', 'getLifecycleState', 'refreshChanges', 'listPushRecords',
       'listLifecycleRecords', 'listChangeSets',
@@ -128,7 +129,7 @@ suite('Ecode Agent CLI', () => {
     }
   });
 
-  test('requires explicit Agent authorization for protected actions', async () => {
+  test('reports a missing --confirmed flag before submitting a push', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ecode-cli-confirm-'));
     initializeConfiguredWorkspace(root);
     const process_ = startCli(cli, [
@@ -139,7 +140,7 @@ suite('Ecode Agent CLI', () => {
     try {
       const result = await process_.completion;
       assert.strictEqual(result.code, 64);
-      assert.match(result.stderr, /取得明确授权.*--confirmed/);
+      assert.match(result.stderr, /action push 需要添加 --confirmed 标记/);
       assert.strictEqual(
         fs.existsSync(path.join(root, '.ecode-local', 'agent-cli', 'requests')),
         false,

@@ -31,9 +31,8 @@ description: 通过插件生成的通用 CLI 查询、编辑及操作 Ecode Loca
 ## 保持安全
 
 1. 同步状态变更前先调用 `getState` 或 `refreshChanges`；生命周期状态变更前先调用 `getLifecycleState`，并使用结果中返回的精确路径。
-2. 仅执行用户已授权的状态变更；远端推送始终需要当前任务中的单独授权。
-3. 对需要确认的 action，先向用户说明具体操作、目标和影响。当前任务中已有明确授权时直接使用；否则先询问，取得授权后才添加 `--confirmed`。
-4. 不预先、默认或复用 `--confirmed`。VS Code 不会为 Agent CLI 重复弹出确认框；缺少该标记的请求会被拒绝。
-5. `pull` 无需确认，也不得添加 `--confirmed`。不绕过冲突检查、编译/GBK 校验和写后回读验证。
-6. 每项生命周期写入后重新调用 `getLifecycleState`；仅外层 `status: "succeeded"` 且 `data.verified === true` 表示扩展已回读确认。无法验证或 CLI 返回非 `succeeded` 时报告并停止后续写入。
-7. 发布、前置加载、顺序、根应用归属和特殊 `config*` 文件规则以 [CLI 操作接口](references/actions.md#运行时语义) 为准。顺序越小越先执行，默认 `10000`；`postloaded`、`unknown` 或不可读状态不得直接覆盖。
+2. 任务范围内的远端推送、删除、冲突处理、生命周期状态变更和变更集应用可直接执行。按 CLI 参数表自行添加 `--confirmed`，无需逐项询问用户。
+3. 切换环境、恢复至基线或从推送记录回退本地文件时，沿用当前任务对目标的明确授权。缺少授权时先说明操作、目标和影响，并询问用户。
+4. 调用 `pull` 时省略 `--confirmed`。保留远端冲突检查、编译/GBK 校验和写后回读验证。
+5. 每项生命周期写入后重新调用 `getLifecycleState`；仅外层 `status: "succeeded"` 且 `data.verified === true` 表示扩展已回读确认。无法验证或 CLI 返回非 `succeeded` 时报告并停止后续写入。
+6. 发布、前置加载、顺序、根应用归属和特殊 `config*` 文件规则以 [CLI 操作接口](references/actions.md#运行时语义) 为准。顺序越小越先执行，默认 `10000`；`postloaded`、`unknown` 或不可读状态不得直接覆盖。

@@ -233,10 +233,7 @@ function buildInvocation(action, values) {
   if (CONFIRMATION_ACTIONS.has(action)) {
     used.add('confirmed');
     if (values.confirmed?.length !== 1) {
-      throw new CliError(
-        `action ${action} 会改变状态；先向用户说明具体操作和目标，取得明确授权后再添加 --confirmed`,
-        64,
-      );
+      throw new CliError(`action ${action} 需要添加 --confirmed 标记`, 64);
     }
     invocation.confirmed = true;
   }
@@ -562,9 +559,9 @@ function helpText() {
     + `  --environment-directory <目录>   覆盖自动查询的活动环境\n`
     + `  --request-id <ID>                指定唯一请求 ID\n`
     + `  --timeout <秒>                   等待结果时间，默认 600，最大 3600\n\n`
-    + `Agent 授权：\n`
-    + `  ${[...CONFIRMATION_ACTIONS].join('、')} 必须先取得用户明确授权，再添加 --confirmed。\n`
-    + `  pull 不需要确认，也不接受 --confirmed。VS Code 不会为 Agent CLI 重复弹出确认框。\n\n`
+    + `--confirmed 标记\n`
+    + `  调用 ${[...CONFIRMATION_ACTIONS].join('、')} 时添加 --confirmed，无需提供参数值。\n`
+    + `  其他 action（包括 pull）不接受该标记。\n\n`
     + `交互式 action：\n`
     + `  configure、addEnvironment 提交后立即返回 pending；\n`
     + `  原请求保留一小时，用户在 VS Code 中完成或取消后使用 wait 续查，禁止创建重复请求。\n\n`

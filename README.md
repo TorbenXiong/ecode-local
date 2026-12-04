@@ -74,7 +74,7 @@ Ecode Local 是面向泛微 E-cology 9 Ecode 开发的 VS Code 扩展，用于�
 
 完成全量拉取后，扩展可根据当前环境提供 Ecode API、表单字段、组件属性以及 `ecodeSDK.setCom/getCom` 的补全、悬停和跳转。
 
-首次配置环境后，扩展还会生成 AI Coding 所需的知识文件、`ecode-local` Skill 和 Agent CLI。通用 Agent 可通过 `getLifecycleState` 读取生命周期状态，并在明确授权后设置文件前置加载、根文件夹前置加载顺序或文件夹发布；操作范围、参数及确认规则以生成的 Skill 为准。每次远端推送和生命周期写操作都需用户针对当前任务明确授权。
+首次配置环境后，扩展会生成 AI Coding 所需的知识文件、`ecode-local` Skill 和 Agent CLI。Agent 可以在当前任务范围内直接推送、删除、处理冲突、调整生命周期状态或应用变更集，无需逐项询问。调整前置加载、顺序或发布状态前，Agent 应先通过 `getLifecycleState` 查询目标的当前状态。
 
 ## 更多文档
 
