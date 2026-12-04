@@ -59,6 +59,7 @@ import {
   type EnvironmentTreeState,
 } from './ui/EcodeTreeProvider';
 import { LifecycleTreeDecorationProvider } from './ui/LifecycleTreeDecorationProvider';
+import { registerSourceDiagnostics } from './ui/SourceDiagnostics';
 import { WorkspaceChangeDecorationProvider } from './ui/WorkspaceChangeDecorationProvider';
 import {
   PROMOTION_DIFF_SCHEME,
@@ -2597,8 +2598,14 @@ class ExtensionController {
       this.scheduleLocalRefresh();
       this.scheduleAiRefresh();
     };
+    const fingerprint = serverFingerprint(profile.serverUrl, profile.username);
     this.localWatcher = vscode.Disposable.from(
       watcher,
+      registerSourceDiagnostics(
+        syncRoot,
+        () => this.service.getResourceRoots(syncRoot, fingerprint),
+        output,
+      ),
       watcher.onDidCreate(schedule),
       watcher.onDidChange(schedule),
       watcher.onDidDelete(schedule),

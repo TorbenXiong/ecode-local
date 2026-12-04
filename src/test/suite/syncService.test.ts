@@ -1260,6 +1260,33 @@ suite('Ecode sync service', () => {
     assert.strictEqual(files.some(file => file.name === 'unsafe.js'), false);
   });
 
+  test('checks the whole selected batch before any remote operation', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const dir = path.join(root, 'ecode', 'Type');
+    fs.writeFileSync(path.join(dir, 'a.js'), 'const edited = 1;');
+    fs.writeFileSync(path.join(dir, 'new.js'), 'const added = 2;');
+    fs.writeFileSync(path.join(dir, 'broken.jsx'), 'const element = <div;');
+    const before = rootTreeRequests;
+    const baseline = harness.store.manifest.files['Type/a.js'].baselineHash;
+
+    const result = await harness.service.pushSelected(
+      ['Type/a.js', 'Type/new.js', 'Type/broken.jsx'], () => undefined,
+    );
+    assert.strictEqual(result.success, false);
+    assert.strictEqual(result.pushed, 0);
+    assert.match(result.errors.join('\n'), /Type\/broken\.jsx/);
+    assert.strictEqual(rootTreeRequests, before);
+    assert.strictEqual(updateFileRequests, 0);
+    assert.strictEqual(files.length, 1);
+    assert.strictEqual(files[0].content, 'const remote = true;\n');
+    assert.strictEqual(harness.store.manifest.files['Type/a.js'].baselineHash, baseline);
+
+    const retry = await harness.service.pushSelected(['Type/a.js', 'Type/new.js'], () => undefined);
+    assert.strictEqual(retry.success, true);
+    assert.strictEqual(retry.pushed, 2);
+  });
+
   test('blocks a GBK-incompatible change set before target preflight requests', async () => {
     const content = `const icon = '${String.fromCodePoint(0x1f600)}';\n`;
     const artifact: ReleaseArtifact = {

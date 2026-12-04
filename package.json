@@ -26,6 +26,7 @@
     "ecCom"
   ],
   "activationEvents": [
+    "workspaceContains:.ecode-local/environments.json",
     "onCommand:ecode.setup",
     "onLanguage:javascript",
     "onLanguage:javascriptreact",

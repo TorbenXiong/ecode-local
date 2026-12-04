@@ -37,12 +37,23 @@ export class EcodeCompiler {
       return result.code;
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`Ecode 前端编译失败: ${remotePath}: ${message}`);
+      const loc = error instanceof Error && 'loc' in error ? error.loc : undefined;
+      const position = loc && typeof loc === 'object'
+        && 'line' in loc && typeof loc.line === 'number'
+        && 'column' in loc && typeof loc.column === 'number'
+        ? { line: loc.line - 1, column: loc.column } : undefined;
+      throw new EcodeCompileError(`Ecode 前端编译失败: ${remotePath}: ${message}`, position);
     }
   }
 
   getVersion(): string {
     return loadBabel().version;
+  }
+}
+
+export class EcodeCompileError extends Error {
+  constructor(message: string, readonly position?: { line: number; column: number }) {
+    super(message);
   }
 }
 

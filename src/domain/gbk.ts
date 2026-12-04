@@ -37,7 +37,8 @@ export function findGbkIncompatibleCharacters(
       line++;
       column = 1;
     } else {
-      column++;
+      // VS Code 和 Babel 均按 UTF-16 码元定位列。
+      column += character.length;
     }
   }
   return issues;

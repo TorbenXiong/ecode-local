@@ -180,7 +180,7 @@ export class LocalWorkspaceScanner {
   }
 }
 
-function isResourcePath(
+export function isResourcePath(
   remotePath: string,
   resourceRoots: ReadonlySet<string>,
 ): boolean {

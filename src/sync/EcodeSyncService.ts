@@ -917,6 +917,23 @@ export class EcodeSyncService {
     }));
     const pushConflicts = new Map<string, SyncChange>();
     const result = emptyResult();
+    const compiledSources = new Map<string, string>();
+    for (const remotePath of selectedPaths) {
+      this.throwIfCancelled(cancellation);
+      const file = local.files.get(remotePath);
+      if (file?.kind === 'text') {
+        try {
+          compiledSources.set(remotePath, this.compiler.compile(remotePath, file.content));
+        } catch (error: unknown) {
+          result.errors.push(errorMessage(error));
+        }
+      }
+    }
+    if (result.errors.length > 0) {
+      result.success = false;
+      result.failed = result.errors.length;
+      return result;
+    }
     let remoteIndex = await this.withAuthentication(context.profile, api =>
       this.remoteScanner.listIndex(
         api,
@@ -1115,7 +1132,7 @@ export class EcodeSyncService {
             result.pushed++;
             return;
           }
-          const compiledContent = this.compiler.compile(remotePath, localFile.content);
+          const compiledContent = compiledSources.get(remotePath)!;
           let existing = remoteIndex.files.get(remotePath);
           if (change.status === 'localAdded' && existing) {
             const latest = await this.remoteScanner.readFile(api, existing);
@@ -1554,13 +1571,7 @@ export class EcodeSyncService {
       fingerprint,
       syncRoot,
     );
-    const appMetadata = await this.store.loadAppMetadata(syncRoot);
-    const resourceRoots = new Set(
-      appMetadata?.serverFingerprint === fingerprint
-        && path.resolve(appMetadata.syncRoot) === path.resolve(syncRoot)
-        ? appMetadata.apps.flatMap(app => app.resourceRoots)
-        : [],
-    );
+    const resourceRoots = await this.getResourceRoots(syncRoot, fingerprint);
     return {
       profile,
       syncRoot,
@@ -1569,6 +1580,16 @@ export class EcodeSyncService {
       resourceRoots,
       fingerprint,
     };
+  }
+
+  async getResourceRoots(syncRoot: string, fingerprint: string): Promise<Set<string>> {
+    const appMetadata = await this.store.loadAppMetadata(syncRoot);
+    return new Set(
+      appMetadata?.serverFingerprint === fingerprint
+        && path.resolve(appMetadata.syncRoot) === path.resolve(syncRoot)
+        ? appMetadata.apps.flatMap(app => app.resourceRoots)
+        : [],
+    );
   }
 
   private async verifyReleaseArtifact(
