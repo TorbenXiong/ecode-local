@@ -38,4 +38,14 @@ suite('Cross-environment field checks', () => {
     assert.match(checkFormFields(artifacts, from, cache('other', 'mode')).findings[0], /未找到字段/);
     assert.strictEqual(checkFormFields([{ ...artifacts[0], operation: 'delete' }], from, from).checked, 0);
   });
+
+  test('summarizes logical matches when live metadata omits physical table names', () => {
+    const source = cache('cost');
+    delete source.files[file].contexts[0].tables[0].tableName;
+    const artifacts = [{ path: file, operation: 'modify' as const,
+      resultContent: 'WfForm.getFieldValue("field123");' }];
+    assert.deepStrictEqual(checkFormFields(artifacts, source, source),
+      { checked: 0, logicalMatches: 1, findings: [] });
+    assert.match(checkFormFields(artifacts, source, cache('owner')).findings[0], /字段映射不同/);
+  });
 });

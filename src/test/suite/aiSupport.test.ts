@@ -77,16 +77,9 @@ suite('AI coding support', () => {
 
     assert.match(generated, /^# Existing instructions/m);
     assert.match(generated, /<!-- ecode-local:ai-start -->/);
-    assert.match(generated, /泛微 E-cology 9 Ecode 前端扩展项目/);
-    assert.match(generated, /不是独立的 Node\.js、React CLI 或普通 Web 项目/);
-    assert.match(generated, /由 Ecode 运行时提供/);
-    assert.match(generated, /Babel 7\.5\.5/);
     assert.match(generated, /\.ecode-local\/common\/ecode-ai\/skills\/ecode-local\/SKILL\.md/);
-    assert.match(generated, /当前环境项目知识位于 `.ecode-local\/dev_env\/ecode-ai\/`/);
-    assert.match(generated, /所有扩展功能统一通过 Skill 提供的 `scripts\/ecode-agent\.cjs` 调用/);
-    assert.match(generated, /不直接读写 `.ecode-local\/agent-cli\/`/);
-    assert.match(generated, /任务范围内的远端推送、删除、冲突处理、生命周期状态变更和变更集应用可直接执行/);
-    assert.doesNotMatch(generated, /当前任务授权/);
+    assert.ok(generated.includes('`dev_env/`'));
+    assert.ok(generated.includes('`.ecode-local/dev_env/ecode-ai/`'));
     assert.strictEqual(updateManagedAgentsContent(previous, 'dev_env'), generated);
     assert.strictEqual(updated, generated);
     assert.strictEqual(removeManagedAgentsContent(generated), original);
@@ -662,16 +655,22 @@ suite('AI coding support', () => {
         'ecode-local',
         'SKILL.md',
       ), 'utf8');
-      assert.match(generatedSkill, /仅通过以下 CLI 调用扩展/);
-      assert.match(generatedSkill, /不直接读写 `.ecode-local` 内部状态或请求\/结果文件/);
-      assert.match(generatedSkill, /生命周期状态变更前先调用 `getLifecycleState`/);
-      assert.match(generatedSkill, /顺序越小越先执行，默认 `10000`/);
+      for (const [directory, file, lookup] of [
+        [result.commonDirectory, 'ecode-globals.d.ts', 'WfFormApi'],
+        [result.commonDirectory, 'ecode-components.d.ts', 'EcComWeaTableProps'],
+        [result.directory, 'workspace-form-metadata.md', 'detail_N'],
+        [result.directory, 'workspace-components.md', 'appId'],
+      ]) {
+        const route = generatedSkill.split('\n').find(line => line.includes(`\`${file}\``));
+        assert.ok(route?.includes(lookup), `${file} should give a lookup key`);
+        assert.ok(fs.existsSync(path.join(directory, file)));
+      }
       const generatedGuide = fs.readFileSync(path.join(
         result.commonDirectory,
         'ecode-ai-guide.md',
       ), 'utf8');
-      assert.match(generatedGuide, /普通发布代码构建到 `cloudstore\/release\/\{appId\}`/);
-      assert.match(generatedGuide, /JS\/CSS 前置代码早于系统和组件执行/);
+      assert.ok(generatedGuide.includes('(skills/ecode-local/SKILL.md)'));
+      assert.ok(generatedGuide.includes('(skills/ecode-local/references/actions.md)'));
       const generatedActions = fs.readFileSync(path.join(
         result.commonDirectory,
         'skills',
@@ -683,11 +682,10 @@ suite('AI coding support', () => {
       assert.match(generatedActions, /setPreloadOrder/);
       assert.match(generatedActions, /setFolderRelease/);
       assert.doesNotMatch(generatedActions, /openOnlineDocumentation/);
-      assert.match(generatedActions, /数值越小越先执行，默认值为 `10000`/);
       assert.match(generatedActions, /`data\.verified`/);
+      assert.match(generatedActions, /wait --request-id <ID>/);
+      assert.match(generatedActions, /`push`[^\n]*--confirmed/);
       assert.match(generatedActions, /`config_default\.js`/);
-      assert.match(generatedActions, /选择唯一的最长匹配/);
-      assert.match(generatedActions, /已通过独立实时查询确认/);
       assert.match(
         fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8'),
         /\.ecode-local\/dev_env\/ecode-ai/,

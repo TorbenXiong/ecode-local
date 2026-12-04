@@ -1,4 +1,4 @@
 interface:
   display_name: "Ecode Local"
-  short_description: "通过 CLI 安全操作 Ecode 工作区"
-  default_prompt: "使用 $ecode-local CLI 查询活动 Ecode 环境，并安全执行用户要求的操作。"
+  short_description: "查询 Ecode API、组件、表单字段，并通过 CLI 同步与发布"
+  default_prompt: "使用 $ecode-local 按我的任务查询对应的 Ecode 知识，或通过 CLI 执行指定操作。"

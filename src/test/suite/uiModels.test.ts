@@ -19,6 +19,41 @@ import {
 } from '../../ui/VirtualDocumentProvider';
 
 suite('Ecode UI models', () => {
+  test('refreshes the existing active environment node for local file changes', () => {
+    const provider = new EcodeTreeProvider();
+    const dev: EnvironmentProfile = {
+      version: 2,
+      id: 'dev',
+      name: '开发',
+      directory: 'dev',
+      serverUrl: 'http://localhost',
+      username: 'tester',
+      workspaceFolder: process.cwd(),
+    };
+    const prod = { ...dev, id: 'prod', name: '生产', directory: 'prod' };
+    provider.update([
+      { environment: prod, active: false },
+      { environment: dev, active: true },
+    ]);
+    const [active, inactive] = provider.getChildren();
+    const events: unknown[] = [];
+    const listener = provider.onDidChangeTreeData(node => events.push(node));
+    const changes: SyncChange[] = [{ path: 'Type/only.js', status: 'localAdded' }];
+    provider.updateLocalChanges(prod.id, changes);
+    provider.updateLocalChanges('missing', changes);
+    assert.deepStrictEqual(events, []);
+
+    provider.updateLocalChanges(dev.id, changes);
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0], active);
+    assert.strictEqual(provider.getChildren()[1], inactive);
+    const group = provider.getChildren(active).find(node =>
+      node.type === 'group' && node.label === '变更 (1)');
+    assert.ok(group);
+    assert.deepStrictEqual(provider.getChildren(group), [{ type: 'change', change: changes[0] }]);
+    listener.dispose();
+  });
+
   test('groups source, sync state, and changes below each environment', () => {
     const provider = new EcodeTreeProvider();
     const changes: SyncChange[] = [{

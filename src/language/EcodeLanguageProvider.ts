@@ -151,7 +151,7 @@ export class EcodeLanguageProvider implements
       parseEcodeComponentNameCompletionContext(textBeforeCursor);
     if (componentNameContext) {
       const registrations = await this.componentRegistry
-        .getRegisteredComponents(componentNameContext.appId);
+        .getRegisteredComponents(componentNameContext.appId, document.uri);
       return registrations
         .filter(component =>
           component.name.toLowerCase()

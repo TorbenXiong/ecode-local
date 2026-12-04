@@ -114,9 +114,10 @@ export function checkFormFields(
   artifacts: ReleaseArtifact[],
   source: FormMetadataCache | undefined,
   target: FormMetadataCache,
-): { checked: number; findings: string[] } {
+): { checked: number; logicalMatches: number; findings: string[] } {
   const findings: string[] = [];
   let checked = 0;
+  let logicalMatches = 0;
   for (const artifact of artifacts) {
     if (artifact.operation === 'delete' || artifact.kind === 'resource' || !artifact.resultContent
       || !/\.[jt]sx?$/i.test(artifact.path) || !/\b(?:WfForm|ModeForm)\b/.test(artifact.resultContent)) {
@@ -144,7 +145,8 @@ export function checkFormFields(
         || (from.tableName && to.tableName && from.tableName !== to.tableName)) {
         reason = '字段映射不同';
       } else if (!from.tableName || !to.tableName) {
-        reason = '无法确认所属表名';
+        logicalMatches++;
+        continue;
       } else {
         checked++;
         continue;
@@ -152,5 +154,5 @@ export function checkFormFields(
       findings.push(`${where}：${reason}；来源 ${from.label}；目标 ${to.label}`);
     }
   }
-  return { checked, findings };
+  return { checked, logicalMatches, findings };
 }

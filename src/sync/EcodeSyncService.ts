@@ -20,6 +20,7 @@ import type {
   ConnectionProfile,
   DeploymentFileResult,
   LocalFileState,
+  LocalFileSummary,
   LocalResourceFileState,
   ManifestEntry,
   PromotionCandidate,
@@ -59,10 +60,17 @@ import {
   type CancellationLike,
   type RemoteDirectoryEntry,
   type RemoteIndex,
+  type RemoteReadFailure,
   type RemoteScan,
 } from './RemoteWorkspaceScanner';
 
 export { SyncCancelledError } from './EcodeErrors';
+
+export interface ChangeRefreshResult {
+  hasSyncBaseline: boolean;
+  changes: SyncChange[];
+  readFailures: RemoteReadFailure[];
+}
 
 interface RemoteFolderDeletion {
   directory: RemoteDirectoryEntry;
@@ -587,7 +595,7 @@ export class EcodeSyncService {
     return results;
   }
 
-  async refreshLocalChanges(): Promise<SyncChange[]> {
+  async refreshLocalChanges(changedPaths?: ReadonlySet<string>): Promise<SyncChange[]> {
     const context = await this.loadContext();
     if (!isManifestInitialized(context.manifest)) {
       this.lastPlan = {
@@ -599,7 +607,7 @@ export class EcodeSyncService {
       };
       return [];
     }
-    const local = await this.localScanner.scan(context.syncRoot, context.resourceRoots);
+    const local = await this.localScanner.scanForStatus(context.syncRoot, context.resourceRoots, changedPaths);
     const changes = await this.mergeStoredConflicts(
       context.syncRoot,
       context.manifest,
@@ -623,9 +631,21 @@ export class EcodeSyncService {
     onProgress: (message: string) => void,
     cancellation?: CancellationLike,
   ): Promise<SyncChange[]> {
+    const result = await this.refreshChangesWithDiagnostics(onProgress, cancellation);
+    return result.changes;
+  }
+
+  async refreshChangesWithDiagnostics(
+    onProgress: (message: string) => void,
+    cancellation?: CancellationLike,
+  ): Promise<ChangeRefreshResult> {
     const context = await this.loadContext();
     if (!isManifestInitialized(context.manifest)) {
-      return this.refreshLocalChanges();
+      return {
+        hasSyncBaseline: false,
+        changes: await this.refreshLocalChanges(),
+        readFailures: [],
+      };
     }
 
     onProgress('正在读取远端状态...');
@@ -682,7 +702,7 @@ export class EcodeSyncService {
       changes,
       warnings: [...plan.warnings, ...remote.errors],
     };
-    return changes;
+    return { hasSyncBaseline: true, changes, readFailures: remote.readFailures };
     } finally {
       await this.remoteScanner.cleanupStaging(remote.stagingRoot);
     }
@@ -700,6 +720,7 @@ export class EcodeSyncService {
         throw new Error('按目录拉取前请先执行全量拉取');
       }
     }
+    const formMetadataCache = await this.store.loadFormMetadataCache(context.fingerprint, context.syncRoot);
     await fs.mkdir(context.syncRoot, { recursive: true });
 
     onProgress('正在验证连接...');
@@ -884,7 +905,7 @@ export class EcodeSyncService {
     try {
       await this.withAuthentication(context.profile, api =>
         this.refreshFormMetadataCache(
-          context.formMetadataCache,
+          formMetadataCache,
           remote,
           api,
           directory,
@@ -1680,7 +1701,6 @@ export class EcodeSyncService {
     profile: ConnectionProfile;
     syncRoot: string;
     manifest: SyncManifest;
-    formMetadataCache: FormMetadataCache;
     resourceRoots: Set<string>;
     fingerprint: string;
   }> {
@@ -1694,16 +1714,11 @@ export class EcodeSyncService {
     );
     const fingerprint = serverFingerprint(profile.serverUrl, profile.username);
     const manifest = await this.store.loadManifest(fingerprint, syncRoot);
-    const formMetadataCache = await this.store.loadFormMetadataCache(
-      fingerprint,
-      syncRoot,
-    );
     const resourceRoots = await this.getResourceRoots(syncRoot, fingerprint);
     return {
       profile,
       syncRoot,
       manifest,
-      formMetadataCache,
       resourceRoots,
       fingerprint,
     };
@@ -2898,7 +2913,7 @@ export class EcodeSyncService {
   private async mergeStoredConflicts(
     syncRoot: string,
     manifest: SyncManifest,
-    localFiles: Map<string, LocalFileState>,
+    localFiles: ReadonlyMap<string, LocalFileSummary>,
     changes: SyncChange[],
   ): Promise<SyncChange[]> {
     const merged = new Map(changes.map(change => [change.path, change]));

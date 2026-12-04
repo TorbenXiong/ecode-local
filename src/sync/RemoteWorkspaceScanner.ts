@@ -25,6 +25,11 @@ export interface CancellationLike {
   readonly isCancellationRequested: boolean;
 }
 
+export interface RemoteReadFailure {
+  path: string;
+  message: string;
+}
+
 export interface RemoteScan {
   files: Map<string, RemoteFileContent>;
   presentPaths: Set<string>;
@@ -32,6 +37,7 @@ export interface RemoteScan {
   ambiguousDirectories: Set<string>;
   unsupported: SyncChange[];
   errors: string[];
+  readFailures: RemoteReadFailure[];
   resourceRoots: Set<string>;
   tree: RemoteTreeNode[];
   apps: EcodeAppMetadata[];
@@ -87,6 +93,7 @@ export class RemoteWorkspaceScanner {
       ...index.unsupportedPaths,
     ];
     const errors: string[] = [];
+    const readFailures: RemoteReadFailure[] = [];
     const total = entries.length;
     let completed = 0;
     onProgress(`正在读取远端文件 0/${total}`);
@@ -103,6 +110,7 @@ export class RemoteWorkspaceScanner {
           if (error instanceof SessionExpiredError) {
             throw error;
           }
+          readFailures.push({ path: entry.path, message: errorMessage(error) });
           if (error instanceof EcodeOperationError && error.code !== undefined) {
             errors.push(`${entry.path}: ${error.message}`);
             return undefined;
@@ -142,6 +150,7 @@ export class RemoteWorkspaceScanner {
       ambiguousDirectories: new Set(index.ambiguousDirectories),
       unsupported,
       errors,
+      readFailures: readFailures.sort((left, right) => left.path.localeCompare(right.path)),
       resourceRoots: index.resourceRoots,
       tree: index.tree,
       apps: index.apps,

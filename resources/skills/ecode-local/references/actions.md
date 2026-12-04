@@ -24,13 +24,15 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs wai
 
 | Action | 参数 | 结果 |
 | --- | --- | --- |
-| `getState` | — | 配置、活动环境、基线、各状态计数和非 `clean` 变更 |
+| `getState` | — | 配置、活动环境、基线，以及扩展内存中上次计算的状态计数和非 `clean` 变更 |
 | `getLifecycleState` | — | 系统信息、接口能力、项目分类、文件前置加载状态和根文件夹发布状态 |
-| `refreshChanges` | — | 重新扫描本地与远端并返回变更；只记录冲突，不应用源码 |
+| `refreshChanges` | — | 需要最新远端状态时调用。已建立基线的环境会重新扫描本地与远端、记录冲突并保留本地源码 |
 | `listPushRecords` | — | 活动环境推送记录 |
 | `listLifecycleRecords` | — | 活动环境中回读验证成功的生命周期变更记录 |
 | `listChangeSets` | — | 工作区变更集 |
 | `getKnowledge` | — | 指南、Skill 和 CLI 路径 |
+
+`refreshChanges` 完整扫描成功时返回 `status: "succeeded"`，`data` 是非 `clean` 变更数组。部分远端文件读取失败时返回 `status: "partial"`，`data.changes` 是已取得的变更，`data.readFailures` 列出各失败文件的 `path` 和 `message`。报告未核对的路径，仅对已核对的路径下结论。尚未建立基线时返回 `rejected`。
 
 `getLifecycleState` 的外层结果骨架为 `{"status":"succeeded","data":{...}}`。生命周期数据位于 `data`：`data.capabilities`（可用读取能力）、`data.systemInfo`、`data.categories[{ id, path, appId?, preStateOrder? }]`、`data.files[{ id, path, fileType, preloadState, canPreload }]` 和 `data.folders[{ id, path, appId?, rootFolder, released?, preStateOrder? }]`。根文件夹的 `preStateOrder` 是 Ecode 前置加载顺序。问号字段缺失表示服务端没有返回可读状态，不能自行猜测。
 
@@ -70,7 +72,7 @@ node .ecode-local/common/ecode-ai/skills/ecode-local/scripts/ecode-agent.cjs wai
 | 发布操作的 `released` 缺失 | 重新查询；仍不可读时说明无法验证，取得针对该风险的授权后才能尝试，不得用 `preStateOrder` 代替 |
 | 顺序操作的 `preStateOrder` 缺失 | 重新查询；仍不可读时说明旧值和结果可能无法验证，取得针对该风险的授权后才能尝试，不得用 `released` 代替 |
 
-一次 action 只接受一个目标。批量任务逐项执行、逐项回读；首个非 `succeeded` 或无法验证的结果出现后停止，并汇总已成功、未验证和未执行项。
+一次 action 只接受一个目标。批量任务逐项执行，每次写入后重新调用 `getLifecycleState` 核对目标。首个非 `succeeded` 或无法验证的结果出现后停止，并汇总已成功、未验证和未执行项。
 
 | Action | 参数 | 说明 |
 | --- | --- | --- |

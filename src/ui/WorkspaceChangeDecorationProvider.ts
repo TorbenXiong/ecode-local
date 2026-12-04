@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { resolveSafeLocalPath } from '../domain/paths';
 import type { SyncChange, SyncChangeStatus } from '../domain/types';
 
 const CHANGE_DECORATIONS: Partial<Record<SyncChangeStatus, {
@@ -42,14 +43,50 @@ export class WorkspaceChangeDecorationProvider implements vscode.FileDecorationP
   readonly onDidChangeFileDecorations = this.changed.event;
 
   private sourceRoot: string | undefined;
-  private changes = new Map<string, SyncChangeStatus>();
+  private changes = new Map<string, { localPath: string; status: SyncChangeStatus }>();
 
-  update(sourceRoot: string | undefined, changes: SyncChange[]): void {
-    this.sourceRoot = sourceRoot ? path.resolve(sourceRoot) : undefined;
-    this.changes = new Map(changes
-      .filter(change => change.status !== 'clean')
-      .map(change => [remotePathKey(change.path), change.status]));
-    this.changed.fire(undefined);
+  update(sourceRoot: string | undefined, changes: readonly SyncChange[]): void {
+    const root = sourceRoot ? path.resolve(sourceRoot) : undefined;
+    const previous = this.changes;
+    const next = new Map<string, { localPath: string; status: SyncChangeStatus }>();
+    if (root) {
+      for (const change of changes) {
+        if (change.status === 'clean') {
+          continue;
+        }
+        try {
+          const localPath = resolveSafeLocalPath(root, change.path);
+          next.set(remotePathKey(change.path), { localPath, status: change.status });
+        } catch {
+          // Unsupported remote names may have no corresponding Explorer URI.
+        }
+      }
+    }
+    const sameRoot = this.sourceRoot && root
+      ? path.relative(this.sourceRoot, root) === ''
+      : this.sourceRoot === root;
+    this.sourceRoot = root;
+    this.changes = next;
+    if (!sameRoot) {
+      this.changed.fire(undefined);
+      return;
+    }
+
+    const changedPaths = new Set<string>();
+    for (const [key, old] of previous) {
+      if (next.get(key)?.localPath !== old.localPath) {
+        changedPaths.add(old.localPath);
+      }
+    }
+    for (const [key, current] of next) {
+      const old = previous.get(key);
+      if (old?.status !== current.status || old.localPath !== current.localPath) {
+        changedPaths.add(current.localPath);
+      }
+    }
+    if (changedPaths.size > 0) {
+      this.changed.fire(Array.from(changedPaths, localPath => vscode.Uri.file(localPath)));
+    }
   }
 
   provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {
@@ -57,8 +94,8 @@ export class WorkspaceChangeDecorationProvider implements vscode.FileDecorationP
     if (!remotePath) {
       return undefined;
     }
-    const status = this.changes.get(remotePathKey(remotePath));
-    return status ? changeDecoration(status) : undefined;
+    const change = this.changes.get(remotePathKey(remotePath));
+    return change && changeDecoration(change.status);
   }
 
   dispose(): void {

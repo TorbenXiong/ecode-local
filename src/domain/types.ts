@@ -156,6 +156,7 @@ export interface LocalResourceFileState extends LocalFileStateBase {
 }
 
 export type LocalFileState = LocalTextFileState | LocalResourceFileState;
+export type LocalFileSummary = Pick<LocalFileState, 'path' | 'kind' | 'hash' | 'size'>;
 
 export type SyncChangeStatus =
   | 'clean'
