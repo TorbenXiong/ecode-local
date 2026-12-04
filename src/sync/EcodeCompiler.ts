@@ -57,7 +57,7 @@ export class EcodeCompileError extends Error {
   }
 }
 
-function loadBabel(): BabelStandalone {
+export function loadBabel(): BabelStandalone {
   if (babel) {
     return babel;
   }

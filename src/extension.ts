@@ -35,6 +35,7 @@ import type {
   LifecycleChange,
   LifecycleChangeRecord,
   PromotionCandidate,
+  ReleaseArtifact,
   PushRecord,
   SyncChange,
   SyncOperationResult,
@@ -46,6 +47,7 @@ import { WorkspaceStore } from './storage/WorkspaceStore';
 import { PromotionStore } from './storage/PromotionStore';
 import { detectLegacyProjects } from './storage/LegacyProjectGuard';
 import { EcodeSyncService, SyncCancelledError } from './sync/EcodeSyncService';
+import { checkFormFields } from './sync/FormFieldCheck';
 import { deployLifecycleChanges } from './sync/LifecycleChangeDeployer';
 import {
   EcodeLifecycleService,
@@ -303,6 +305,8 @@ class ExtensionController {
         this.runCommandSafely(() => this.createChangeSet())),
       vscode.commands.registerCommand('ecode.applyChangeSet', (argument?: unknown) =>
         this.runCommandSafely(() => this.applyChangeSet(argument))),
+      vscode.commands.registerCommand('ecode.checkChangeSetFields', (argument?: unknown) =>
+        this.runCommandSafely(() => this.showChangeSetFieldCheck(argument))),
       vscode.commands.registerCommand('ecode.deleteChangeSet', (argument?: unknown) =>
         this.runCommandSafely(() => this.deleteChangeSet(argument))),
       vscode.commands.registerCommand('ecode.refreshAiSupport', () =>
@@ -1559,10 +1563,39 @@ class ExtensionController {
     );
   }
 
+  private async checkChangeSetFields(changeSet: ChangeSet, target: EnvironmentProfile, artifacts: ReleaseArtifact[]) {
+    const source = await this.store.getEnvironment(changeSet.sourceEnvironmentId);
+    const readCache = (environment: EnvironmentProfile) => this.store.loadFormMetadataCache(
+      serverFingerprint(environment.serverUrl, environment.username),
+      resolveEnvironmentSourceRoot(environment.workspaceFolder, environment.directory),
+    );
+    const [from, to] = await Promise.all([source && readCache(source), readCache(target)]);
+    const report = checkFormFields(artifacts, from, to);
+    output.info(`字段检查 ${changeSet.name}（${source?.name ?? '来源环境已删除'} → ${target.name}）：`
+      + `${report.checked} 处映射一致，${report.findings.length} 项待核对（基于本地字段缓存）`);
+    for (const finding of report.findings) {
+      output.warn(finding);
+    }
+    return report;
+  }
+
+  private async showChangeSetFieldCheck(argument?: unknown): Promise<void> {
+    const target = await this.store.getActiveEnvironment();
+    if (!target) {
+      throw new Error('请先配置目标环境');
+    }
+    const store = this.promotionStore(target.workspaceFolder);
+    const changeSet = await this.selectChangeSet(store, argument, `选择要在“${target.name}”核对字段的变更集`);
+    if (changeSet) {
+      await this.checkChangeSetFields(changeSet, target, await store.materializeChangeSet(changeSet));
+      output.show(true);
+    }
+  }
+
   private async applyChangeSet(
     argument?: unknown,
     confirmationSource: ConfirmationSource = 'vscode',
-  ): Promise<DeploymentRecord['status'] | false> {
+  ): Promise<{ deploymentStatus: DeploymentRecord['status']; fieldWarnings?: string[] } | false> {
     const target = await this.store.getActiveEnvironment();
     if (!target) {
       throw new Error('请先配置并激活当前环境');
@@ -1613,6 +1646,7 @@ class ExtensionController {
         preflight.files,
       ));
     }
+    const fields = await this.checkChangeSetFields(changeSet, target, artifacts);
     if (confirmationSource === 'vscode') {
       const preloadCount = lifecycleChanges.filter(change =>
         change.kind === 'filePreload').length;
@@ -1625,9 +1659,15 @@ class ExtensionController {
           + `本次将处理 ${artifacts.length} 个文件、${preloadCount} 项文件前置、`
           + `${orderCount} 项加载顺序、${releaseCount} 项发布状态，`
           + '生命周期配置只会在代码全部成功后执行。',
-        { modal: true },
+        { modal: true, detail: fields.findings.length
+          ? `字段检查有 ${fields.findings.length} 项待核对：\n${fields.findings.slice(0, 3).join('\n')}`
+          : undefined },
         '确认应用',
+        ...(fields.findings.length ? ['查看完整字段报告'] : []),
       );
+      if (confirmation === '查看完整字段报告') {
+        output.show(true);
+      }
       if (confirmation !== '确认应用') {
         return false;
       }
@@ -1715,7 +1755,10 @@ class ExtensionController {
         return record.status;
       },
     );
-    return completed ?? false;
+    return completed ? {
+      deploymentStatus: completed,
+      ...(fields.findings.length ? { fieldWarnings: fields.findings } : {}),
+    } : false;
   }
 
   private async deleteChangeSet(
@@ -3146,17 +3189,18 @@ function confirmedOperationResult(
 }
 
 function changeSetApplicationResult(
-  status: DeploymentRecord['status'] | false,
+  result: { deploymentStatus: DeploymentRecord['status']; fieldWarnings?: string[] } | false,
 ): AiInvocationResult {
-  if (status === false) {
+  if (!result) {
     return { status: 'cancelled', message: '用户未确认应用变更集或操作未开始' };
   }
+  const status = result.deploymentStatus;
   if (status === 'succeeded') {
-    return { status: 'succeeded', data: { deploymentStatus: status } };
+    return { status: 'succeeded', data: result };
   }
   return {
     status: status === 'partial' ? 'partial' : 'failed',
-    data: { deploymentStatus: status },
+    data: result,
     message: `变更集应用结果：${status}`,
   };
 }

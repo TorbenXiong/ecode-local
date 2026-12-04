@@ -152,6 +152,10 @@
         "icon": "$(git-pull-request-create)"
       },
       {
+        "command": "ecode.checkChangeSetFields",
+        "title": "Ecode: 检查变更集在当前环境的表单字段"
+      },
+      {
         "command": "ecode.applyChangeSet",
         "title": "Ecode: 应用变更集到当前环境",
         "icon": "$(rocket)"
@@ -325,6 +329,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "ecode.checkChangeSetFields",
+          "when": "view == ecode.workspace && viewItem == ecode.changeSet",
+          "group": "1_review"
+        },
         {
           "command": "ecode.pullDirectory",
           "when": "view == ecode.workspace && viewItem =~ /^ecode[.]lifecycle[.]folder($|[.])/",
