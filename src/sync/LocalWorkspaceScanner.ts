@@ -106,7 +106,7 @@ export class LocalWorkspaceScanner {
           }
         }
         try {
-          assertNoCaseCollisions(files.keys());
+          assertNoCaseCollisions([...files.keys(), ...unsupported.keys()]);
           if (this.statusRevision === revision) {
             this.statusSnapshot = { ...previous, files, unsupported };
           }

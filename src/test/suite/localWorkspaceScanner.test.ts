@@ -86,6 +86,17 @@ suite('Local workspace scanner', () => {
     assert.strictEqual(removed.files.size, 0);
   });
 
+  test('removes a stale warning when only the new spelling of a renamed file is reported', async () => {
+    const scanner = new LocalWorkspaceScanner();
+    const roots = new Set<string>();
+    fs.writeFileSync(path.join(root, 'Bad.bin'), Buffer.from([0xff]));
+    await scanner.scanForStatus(root, roots);
+
+    fs.renameSync(path.join(root, 'Bad.bin'), path.join(root, 'bad.bin'));
+    const result = await scanner.scanForStatus(root, roots, new Set(['bad.bin']));
+    assert.deepStrictEqual(result.unsupported.map(change => change.path), ['bad.bin']);
+  });
+
   test('treats every file below a known resource root as raw bytes', async () => {
     const resourceDirectory = path.join(root, 'App', 'resources');
     fs.mkdirSync(resourceDirectory, { recursive: true });
