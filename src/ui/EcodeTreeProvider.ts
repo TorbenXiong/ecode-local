@@ -63,7 +63,7 @@ interface SourceDirectoryTreeNode {
   resourceUri: vscode.Uri;
   active: boolean;
   lifecycleLoaded: boolean;
-  children: EcodeTreeNode[];
+  state: EnvironmentTreeState;
 }
 
 type EcodeTreeNode =
@@ -98,7 +98,7 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
   private readonly changed = new vscode.EventEmitter<EcodeTreeNode | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
 
-  private environments: EnvironmentTreeState[] = [];
+  private environments: Extract<EcodeTreeNode, { type: 'environment' }>[] = [];
   private changeSets: ChangeSet[] = [];
   private deployments: DeploymentRecord[] = [];
   private lifecycleRefreshHandler: (() => void) | undefined;
@@ -126,10 +126,18 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
     deployments: DeploymentRecord[] = [],
   ): void {
     this.environments = [...environments].sort((left, right) =>
-      Number(right.active) - Number(left.active));
+      Number(right.active) - Number(left.active)).map(state => ({ type: 'environment', state }));
     this.changeSets = changeSets;
     this.deployments = deployments;
     this.changed.fire(undefined);
+  }
+
+  updateLocalChanges(environmentId: string, changes: SyncChange[]): void {
+    const node = this.environments.find(item => item.state.active && item.state.environment.id === environmentId);
+    if (node) {
+      node.state = { ...node.state, changes };
+      this.changed.fire(node);
+    }
   }
 
   getTreeItem(element: EcodeTreeNode): vscode.TreeItem {
@@ -377,7 +385,20 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
       if (element.active && !element.lifecycleLoaded) {
         this.lifecycleRefreshHandler?.();
       }
-      return element.children;
+      const { lifecycle, apps, changes } = element.state;
+      if (element.active && lifecycle) {
+        return buildLifecycleSourceTree(lifecycle, element.resourceUri.fsPath, apps ?? [], changes ?? []);
+      }
+      return [element.active ? {
+        type: 'message',
+        label: '读取 Ecode 源码结构',
+        command: { command: 'ecode.refreshLifecycleDecorations', title: '读取 Ecode 源码结构' },
+        icon: { id: 'refresh', color: 'charts.blue' },
+      } : {
+        type: 'message',
+        label: '切换到此环境后查看源码结构',
+        icon: { id: 'arrow-both' },
+      }];
     }
     if (element?.type === 'pushRecord') {
       return element.record.files.map(file => ({
@@ -420,10 +441,7 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
     }
 
     return [
-      ...this.environments.map(state => ({
-        type: 'environment' as const,
-        state,
-      })),
+      ...this.environments,
       {
         type: 'group',
         label: '跨环境变更集',
@@ -508,29 +526,6 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
           icon: { id: 'history', color: 'disabledForeground' },
       }];
 
-    const sourceChildren: EcodeTreeNode[] = active
-      ? state.lifecycle
-          ? buildLifecycleSourceTree(
-            state.lifecycle,
-            path.resolve(environment.workspaceFolder, environment.directory),
-            state.apps ?? [],
-            state.changes ?? [],
-          )
-        : [{
-            type: 'message',
-            label: '读取 Ecode 源码结构',
-            command: {
-              command: 'ecode.refreshLifecycleDecorations',
-              title: '读取 Ecode 源码结构',
-            },
-            icon: { id: 'refresh', color: 'charts.blue' },
-          }]
-      : [{
-          type: 'message',
-          label: '切换到此环境后查看源码结构',
-          icon: { id: 'arrow-both' },
-        }];
-
     return [
       {
         type: 'sourceDirectory',
@@ -541,7 +536,7 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
         )),
         active,
         lifecycleLoaded: Boolean(state.lifecycle && state.lifecycleFresh),
-        children: sourceChildren,
+        state,
       },
       {
         type: 'group',
@@ -599,12 +594,12 @@ export class EcodeTreeProvider implements vscode.TreeDataProvider<EcodeTreeNode>
   }
 
   private environmentName(id: string): string {
-    return this.environments.find(state =>
-      state.environment.id === id)?.environment.name ?? id;
+    return this.environments.find(node =>
+      node.state.environment.id === id)?.state.environment.name ?? id;
   }
 
   private activeEnvironmentId(): string | undefined {
-    return this.environments.find(state => state.active)?.environment.id;
+    return this.environments.find(node => node.state.active)?.state.environment.id;
   }
 }
 

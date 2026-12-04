@@ -30,6 +30,9 @@ interface StringLiteral {
 }
 
 export function parseEcodeComponentCalls(source: string): EcodeComponentCall[] {
+  if (!source.includes('ecodeSDK') || (!source.includes('setCom') && !source.includes('getCom'))) {
+    return [];
+  }
   const calls: EcodeComponentCall[] = [];
   let offset = 0;
   while (offset < source.length) {

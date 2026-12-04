@@ -45,8 +45,13 @@ export interface AiSupportRefreshResult {
   changedFiles: readonly string[];
 }
 
+export type AiRefreshMode = 'full' | 'automatic' | 'components';
+
 export class AiSupportService {
   private operationQueue: Promise<void> = Promise.resolve();
+  private commonFiles?: Record<string, string>;
+  private readonly installedCommonDirectories = new Set<string>();
+  private lastEnvironment?: { directory: string; files: Record<string, string> };
 
   constructor(
     private readonly registry: WorkspaceComponentRegistry,
@@ -62,12 +67,16 @@ export class AiSupportService {
       .get<boolean>('aiSupport.enabled', true);
   }
 
-  refresh(profile: ConnectionProfile): Promise<AiSupportRefreshResult> {
-    return this.enqueue(() => this.refreshNow(profile));
+  refresh(
+    profile: ConnectionProfile,
+    mode: AiRefreshMode = 'full',
+  ): Promise<AiSupportRefreshResult> {
+    return this.enqueue(() => this.refreshNow(profile, mode));
   }
 
   private async refreshNow(
     profile: ConnectionProfile,
+    mode: AiRefreshMode,
   ): Promise<AiSupportRefreshResult> {
     if (!this.isEnabled(profile.workspaceFolder)) {
       return {
@@ -80,59 +89,62 @@ export class AiSupportService {
       profile.workspaceFolder,
       profile.environmentDirectory,
     );
-    await this.registry.refreshSourceRoot(sourceRoot);
+    if (mode === 'full') {
+      await this.registry.refreshSourceRoot(sourceRoot);
+    }
     const calls = await this.registry.getSnapshot(sourceRoot);
-    const commonGenerated: Record<string, string> = {
-      'ecode-globals.d.ts': generateGlobalDeclarations(),
-      'ecode-components.d.ts': generateComponentDeclarations(),
-      'ecode-ai-guide.md': generateAiGuide(),
-      ...await this.loadSkillFiles(),
-    };
-    commonGenerated['manifest.json'] = generatedManifest(
-      this.extensionVersion,
-      commonGenerated,
+    const directory = environmentAiDirectory(profile);
+    const commonDirectory = commonAiDirectory(profile.workspaceFolder);
+    const changedFiles: string[] = [];
+    if (mode === 'full' || !this.installedCommonDirectories.has(commonDirectory)) {
+      this.installedCommonDirectories.delete(commonDirectory);
+      if (!this.commonFiles) {
+        const common: Record<string, string> = {
+          'ecode-globals.d.ts': generateGlobalDeclarations(),
+          'ecode-components.d.ts': generateComponentDeclarations(),
+          'ecode-ai-guide.md': generateAiGuide(),
+          ...await this.loadSkillFiles(),
+        };
+        common['manifest.json'] = generatedManifest(this.extensionVersion, common);
+        this.commonFiles = common;
+      }
+      await writeGeneratedFiles(commonDirectory, this.commonFiles, changedFiles);
+      this.installedCommonDirectories.add(commonDirectory);
+    }
+
+    const previous = mode === 'components' && this.lastEnvironment?.directory === directory
+      ? this.lastEnvironment.files
+      : undefined;
+    const components = generateWorkspaceComponents(
+      profile.workspaceFolder,
+      calls,
+      profile.environmentDirectory,
     );
+    if (previous?.['workspace-components.md'] === components) {
+      return { directory, commonDirectory, changedFiles };
+    }
     const environmentGenerated: Record<string, string> = {
-      'workspace-components.md': generateWorkspaceComponents(
-        profile.workspaceFolder,
-        calls,
-        profile.environmentDirectory,
-      ),
-      'workspace-form-metadata.md': generateWorkspaceFormMetadata(
-        this.formRegistry.getSnapshot(),
-        profile.environmentDirectory,
-      ),
+      'workspace-components.md': components,
+      'workspace-form-metadata.md': previous?.['workspace-form-metadata.md']
+        ?? generateWorkspaceFormMetadata(this.formRegistry.getSnapshot(), profile.environmentDirectory),
     };
     environmentGenerated['manifest.json'] = generatedManifest(
       this.extensionVersion,
       environmentGenerated,
     );
 
-    const commonDirectory = commonAiDirectory(profile.workspaceFolder);
-    const directory = environmentAiDirectory(profile);
-    const changedFiles: string[] = [];
-    for (const [targetDirectory, generated] of [
-      [commonDirectory, commonGenerated],
-      [directory, environmentGenerated],
-    ] as const) {
-      await fs.mkdir(targetDirectory, { recursive: true });
-      for (const [name, content] of Object.entries(generated)) {
-        const file = path.join(targetDirectory, name);
-        if (await writeIfChanged(file, content)) {
-          changedFiles.push(file);
-        }
+    this.lastEnvironment = undefined;
+    await writeGeneratedFiles(directory, environmentGenerated, changedFiles, previous);
+
+    if (!previous) {
+      const agentsFile = path.join(profile.workspaceFolder, 'AGENTS.md');
+      const currentAgents = await readOptionalFile(agentsFile);
+      const nextAgents = updateManagedAgentsContent(currentAgents, profile.environmentDirectory);
+      if (nextAgents !== currentAgents && await writeIfChanged(agentsFile, nextAgents)) {
+        changedFiles.push(agentsFile);
       }
     }
-
-    const agentsFile = path.join(profile.workspaceFolder, 'AGENTS.md');
-    const currentAgents = await readOptionalFile(agentsFile);
-    const nextAgents = updateManagedAgentsContent(
-      currentAgents,
-      profile.environmentDirectory,
-    );
-    if (nextAgents !== currentAgents && await writeIfChanged(agentsFile, nextAgents)) {
-      changedFiles.push(agentsFile);
-    }
+    this.lastEnvironment = { directory, files: environmentGenerated };
     if (changedFiles.length > 0) {
       this.output.info(
         `AI coding support refreshed: ${changedFiles
@@ -154,6 +166,8 @@ export class AiSupportService {
     profile: ConnectionProfile,
     environmentDirectories: readonly string[],
   ): Promise<void> {
+    this.installedCommonDirectories.delete(commonAiDirectory(profile.workspaceFolder));
+    this.lastEnvironment = undefined;
     await this.removeManagedDirectory(
       commonAiDirectory(profile.workspaceFolder),
       COMMON_MANAGED_FILES,
@@ -257,35 +271,13 @@ export function updateManagedAgentsContent(
 ): string {
   const block = [
     AGENTS_START,
-    '## Ecode 项目说明',
+    '## Ecode 工作区',
     '',
-    '这是一个泛微 E-cology 9 Ecode 前端扩展项目。',
+    '源码由泛微 E-cology 9 在浏览器中加载。表单 API、ecodeSDK、ecCom 和 antd 由平台提供，JavaScript 兼容 Babel 7.5.5。',
     '',
-    'Ecode 是运行在 E-cology 浏览器环境中的前端扩展平台，不是独立的 '
-      + 'Node.js、React CLI 或普通 Web 项目。源码由 Ecode 平台加载、编译和执行。',
-    '',
-    '### AI 工作入口',
-    '',
-    '- 处理 Ecode 环境、同步、冲突、前置加载、文件夹发布、推送记录、'
-      + '变更集、API/组件知识或 AI 支持时，'
-      + '必须先阅读 `.ecode-local/common/ecode-ai/skills/ecode-local/SKILL.md`。',
-    '- 所有扩展功能统一通过 Skill 提供的 `scripts/ecode-agent.cjs` 调用。',
-    `- 当前活动环境源码目录是 \`${environmentDirectory}/\`。`,
+    `- 当前活动环境源码目录为 \`${environmentDirectory}/\`。业务代码修改和推送以此目录为范围，其他文件仅按用户明确要求修改。`,
     `- 当前环境项目知识位于 \`.ecode-local/${environmentDirectory}/ecode-ai/\`。`,
-    '- 公共 API 与组件知识位于 `.ecode-local/common/ecode-ai/`。',
-    '',
-    '### 不可绕过的边界',
-    '',
-    '- 业务代码修改限制在活动环境源码目录，除非用户明确要求其他文件。',
-    '- 不直接读写 `.ecode-local/agent-cli/` 或其他内部状态；由 CLI 负责通信。',
-    '- 用户要求只读时仍可运行 CLI，但只能调用只读 action。',
-    '- 不把 `.ecode-local/`、`AGENTS.md` 或工作区其他文件推送到 Ecode。',
-    '- 任务范围内的远端推送、删除、冲突处理、生命周期状态变更和变更集应用可直接执行。'
-      + '按 Skill 中的参数说明传入 `--confirmed`。',
-    '- 拉取无需确认；不绕过远端冲突检查、编译/GBK 校验和写后回读验证。',
-    '- `ecodeSDK`、`WfForm`、`ModeForm`、`ModeList`、`ecCom` 和 `antd` '
-      + '由 Ecode 运行时提供，不因缺少 import 而安装依赖。',
-    '- JavaScript 语法兼容能力以 Babel 7.5.5 为准。',
+    '- 编辑 Ecode 源码、查询知识或操作扩展时，按 [Ecode Skill](.ecode-local/common/ecode-ai/skills/ecode-local/SKILL.md) 选择资料或 CLI 操作。',
     AGENTS_END,
   ].join('\n');
   if (current === undefined || current.length === 0) {
@@ -348,6 +340,20 @@ function allIndexes(value: string, search: string): number[] {
     offset = index + search.length;
   }
   return indexes;
+}
+
+async function writeGeneratedFiles(
+  directory: string,
+  generated: Record<string, string>,
+  changedFiles: string[],
+  previous?: Record<string, string>,
+): Promise<void> {
+  for (const [name, content] of Object.entries(generated)) {
+    const file = path.join(directory, name);
+    if (previous?.[name] !== content && await writeIfChanged(file, content)) {
+      changedFiles.push(file);
+    }
+  }
 }
 
 async function writeIfChanged(file: string, content: string): Promise<boolean> {

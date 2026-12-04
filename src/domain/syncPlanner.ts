@@ -1,5 +1,6 @@
 import type {
   LocalFileState,
+  LocalFileSummary,
   RemoteFileContent,
   SyncChange,
   SyncManifest,
@@ -120,7 +121,7 @@ export function buildSyncPlan(
 
 export function buildLocalChanges(
   manifest: SyncManifest,
-  localFiles: Map<string, LocalFileState>,
+  localFiles: ReadonlyMap<string, LocalFileSummary>,
 ): SyncChange[] {
   const paths = new Set([...Object.keys(manifest.files), ...localFiles.keys()]);
   const changes: SyncChange[] = [];

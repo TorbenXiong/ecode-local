@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+  changeRefreshInvocationResult,
   countChanges,
   isPushableChange,
   lifecycleMutationInvocationResult,
@@ -142,6 +143,27 @@ suite('Ecode Extension Test Suite', () => {
         status: 'succeeded',
         data: { changed: false, verified: true },
       },
+    );
+  });
+
+  test('reports refresh coverage while keeping successful Agent change arrays compatible', () => {
+    const changed: SyncChange = { path: 'Type/a.js', status: 'remoteModified' };
+    const refresh = {
+      hasSyncBaseline: true,
+      changes: [changed, { path: 'Type/b.js', status: 'clean' } as SyncChange],
+      readFailures: [],
+    };
+    assert.deepStrictEqual(changeRefreshInvocationResult(refresh), {
+      status: 'succeeded',
+      data: [changed],
+    });
+    const readFailures = [{ path: 'Type/c.js', message: 'HTTP 500' }];
+    const partial = changeRefreshInvocationResult({ ...refresh, readFailures });
+    assert.strictEqual(partial.status, 'partial');
+    assert.deepStrictEqual(partial.data, { changes: [changed], readFailures });
+    assert.strictEqual(
+      changeRefreshInvocationResult({ ...refresh, hasSyncBaseline: false }).status,
+      'rejected',
     );
   });
 

@@ -1,6 +1,7 @@
 .vscode/**
 src/**
 docs/**
+dist/**
 AGENTS.md
 tsconfig.json
 esbuild.mjs
