@@ -1855,6 +1855,52 @@ suite('Ecode sync service', () => {
     );
   });
 
+  test('merges from immutable inputs, preserves a draft on reopen, and applies only locally', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const file = 'Type/a.js';
+    const local = path.join(root, 'ecode', file);
+    fs.writeFileSync(local, 'local');
+    files[0].content = 'remote';
+    await harness.service.pull(() => undefined);
+    const draft = await harness.service.prepareTextMerge(file);
+    assert.strictEqual(fs.readFileSync(draft.base, 'utf8'), 'const remote = true;\n');
+    assert.strictEqual(fs.readFileSync(draft.local, 'utf8'), 'local');
+    assert.strictEqual(fs.readFileSync(draft.remote, 'utf8'), 'remote');
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /冲突标记/);
+    fs.writeFileSync(draft.result, 'merged');
+    assert.deepStrictEqual(await harness.service.prepareTextMerge(file), draft);
+    assert.strictEqual(fs.readFileSync(draft.result, 'utf8'), 'merged');
+    await assert.rejects(harness.service.applyTextMerge(file, () => { throw new Error('未保存'); }), /未保存/);
+    fs.writeFileSync(local, 'new local');
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /没有合并草稿/);
+    fs.writeFileSync(local, 'local');
+    await harness.service.applyTextMerge(file, () => undefined);
+    assert.strictEqual(fs.readFileSync(local, 'utf8'), 'merged');
+    assert.strictEqual(files[0].content, 'remote');
+    assert.strictEqual(updateFileRequests, 0);
+    assert.strictEqual(harness.store.manifest.files[file].baselineHash, hashText('remote'));
+    assert.strictEqual(harness.store.conflicts.has(file), false);
+    assert.strictEqual(harness.store.recoveries.at(-1)?.content, 'local');
+  });
+
+  test('rejects the saved merge when remote changes again', async () => {
+    const harness = createHarness(root, baseUrl);
+    await harness.service.pull(() => undefined);
+    const file = 'Type/a.js';
+    const local = path.join(root, 'ecode', file);
+    fs.writeFileSync(local, 'local');
+    files[0].content = 'first';
+    await harness.service.pull(() => undefined);
+    const draft = await harness.service.prepareTextMerge(file);
+    fs.writeFileSync(draft.result, 'merged');
+    files[0].content = 'second';
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /再次变化/);
+    assert.strictEqual(fs.readFileSync(local, 'utf8'), 'local');
+    assert.strictEqual(harness.store.conflicts.get(file)?.remoteHash, hashText('second'));
+    await assert.rejects(harness.service.applyTextMerge(file, () => undefined), /没有合并草稿/);
+  });
+
   test('keeps successful push baselines when a later selected upload fails', async () => {
     const directory = path.join(root, 'ecode', 'Type');
     fs.mkdirSync(directory, { recursive: true });

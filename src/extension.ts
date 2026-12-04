@@ -62,6 +62,7 @@ import {
 } from './ui/EcodeTreeProvider';
 import { LifecycleTreeDecorationProvider } from './ui/LifecycleTreeDecorationProvider';
 import { registerSourceDiagnostics } from './ui/SourceDiagnostics';
+import { openTextMergeEditor } from './ui/TextMergeEditor';
 import { WorkspaceChangeDecorationProvider } from './ui/WorkspaceChangeDecorationProvider';
 import {
   PROMOTION_DIFF_SCHEME,
@@ -299,8 +300,17 @@ class ExtensionController {
       vscode.commands.registerCommand('ecode.openDiff', (change: SyncChange) => this.openDiff(change)),
       vscode.commands.registerCommand('ecode.revertChange', (change?: SyncChange) =>
         this.revertChange(change)),
-      vscode.commands.registerCommand('ecode.resolveConflict', (change: SyncChange) =>
-        this.resolveConflict(change)),
+      vscode.commands.registerCommand('ecode.resolveConflict', (item?: SyncChange | { change: SyncChange }) =>
+        this.runCommandSafely(async () => {
+          const change = item && 'change' in item ? item.change : item;
+          const selected = change ?? (await vscode.window.showQuickPick(
+            this.changes.filter(entry => entry.status === 'conflict').map(entry => ({ label: entry.path, entry })),
+            { title: '选择要解决的冲突' },
+          ))?.entry;
+          if (selected) {
+            await this.resolveConflict(selected);
+          }
+        })),
       vscode.commands.registerCommand('ecode.createChangeSet', () =>
         this.runCommandSafely(() => this.createChangeSet())),
       vscode.commands.registerCommand('ecode.applyChangeSet', (argument?: unknown) =>
@@ -1945,7 +1955,13 @@ class ExtensionController {
       });
       return completed === true;
     }
+    const mergeProfile = !explicitResolution && change.conflictReason === 'bothModified' && change.kind !== 'resource'
+      ? await this.store.getProfile() : undefined;
     const actions = [
+      ...(mergeProfile ? [
+        { label: '打开三方合并', description: '查看基线、本地和远端，在独立草稿中合并', value: 'openMerge' as const },
+        { label: '应用已保存的合并草稿', description: '复核两端后更新本地源码和基线', value: 'applyMerge' as const },
+      ] : []),
       {
         label: '接受最新远端',
         description: '先备份本地内容，再以远端内容替换本地',
@@ -1975,6 +1991,30 @@ class ExtensionController {
         );
     if (!action) {
       return false;
+    }
+
+    if (mergeProfile && (action.value === 'openMerge' || action.value === 'applyMerge')) {
+      const completed = await this.runExclusive('正在处理合并草稿...', async () => {
+        const profile = await this.store.getProfile();
+        if (!profile || profile.environmentId !== mergeProfile.environmentId
+          || profile.workspaceFolder !== mergeProfile.workspaceFolder || profile.serverUrl !== mergeProfile.serverUrl
+          || profile.username !== mergeProfile.username) {
+          throw new Error('活动环境已切换，请重新选择冲突');
+        }
+        if (action.value === 'openMerge') {
+          const root = resolveEnvironmentSourceRoot(profile.workspaceFolder, profile.environmentDirectory);
+          requireSavedMergeFiles(resolveSafeLocalPath(root, change.path));
+          const inputs = await this.service.prepareTextMerge(change.path);
+          await openTextMergeEditor(inputs);
+          vscode.window.showInformationMessage('完成合并并保存后，在该冲突上选择“应用已保存的合并草稿”。');
+        } else {
+          await this.service.applyTextMerge(change.path, requireSavedMergeFiles);
+          this.changes = this.service.getLastPlan()?.changes ?? [];
+          vscode.window.showInformationMessage('合并草稿已应用到本地，远端版本已设为基线。');
+        }
+        return true;
+      });
+      return completed === true;
     }
 
     if (confirmationSource === 'vscode') {
@@ -3148,6 +3188,13 @@ function requireLifecyclePath<T extends { path: string }>(
     throw new Error(`${targetLabel}路径不唯一，无法安全操作: ${remotePath}`);
   }
   return matches[0];
+}
+
+function requireSavedMergeFiles(...paths: string[]): void {
+  if (vscode.workspace.textDocuments.some(document => document.isDirty
+    && paths.some(file => sameLocalPath(file, document.uri.fsPath)))) {
+    throw new Error('请先保存本地文件和合并草稿，再继续处理冲突');
+  }
 }
 
 function sameLocalPath(
