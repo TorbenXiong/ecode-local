@@ -10,6 +10,7 @@ suite('Auth manager', () => {
   let baseUrl: string;
   let publicKey: string;
   let allowTree: boolean;
+  let loginCode: unknown;
   let rotateSessionOnLogin: boolean;
   let treeRequests: number;
   let treeCookie: string | undefined;
@@ -24,6 +25,7 @@ suite('Auth manager', () => {
 
   setup(async () => {
     allowTree = true;
+    loginCode = '0';
     rotateSessionOnLogin = false;
     treeRequests = 0;
     treeCookie = undefined;
@@ -46,7 +48,7 @@ suite('Auth manager', () => {
         if (rotateSessionOnLogin) {
           response.setHeader('Set-Cookie', 'ecology_JSessionid=authenticated-session; Path=/');
         }
-        response.end(JSON.stringify({ msgcode: '0' }));
+        response.end(JSON.stringify({ msgcode: loginCode }));
         return;
       }
       if (request.url === '/api/ecode/type/tree') {
@@ -102,6 +104,30 @@ suite('Auth manager', () => {
     assert.strictEqual(treeCookie, 'ecology_JSessionid=authenticated-session');
     assert.strictEqual(treeRequests, 1);
   });
+
+  test('verifies the root file tree when the login success code is numeric zero', async () => {
+    loginCode = 0;
+    const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+
+    const result = await auth.connect(createProfile(baseUrl), 'test-password');
+
+    assert.strictEqual(result.success, true);
+    assert.strictEqual(treeRequests, 1);
+  });
+
+  for (const code of [1, '1', '', false, null, undefined]) {
+    test(`rejects login code ${JSON.stringify(code)} before requesting the tree`, async () => {
+      loginCode = code;
+      const secrets = new MemorySecrets();
+      const auth = new AuthManager({ secrets } as never);
+
+      const result = await auth.connect(createProfile(baseUrl), 'test-password');
+
+      assert.strictEqual(result.success, false);
+      assert.strictEqual(treeRequests, 0);
+      assert.deepStrictEqual(secrets.keys(), []);
+    });
+  }
 
   test('rejects a successful login when the root file tree is unavailable', async () => {
     allowTree = false;
