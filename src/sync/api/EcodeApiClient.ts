@@ -4,6 +4,10 @@ import { basename } from 'path';
 import { Readable } from 'stream';
 import type { ApiResponse } from './types';
 
+export function isLoginSuccessCode(msgcode: unknown): boolean {
+  return msgcode === '0' || msgcode === 0;
+}
+
 export class EcodeApiClient {
   private cookie: string | undefined;
 

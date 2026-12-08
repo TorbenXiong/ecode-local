@@ -1,6 +1,6 @@
 import type * as vscode from 'vscode';
 import type { ConnectionProfile } from '../../domain/types';
-import { EcodeApiClient } from '../api/EcodeApiClient';
+import { EcodeApiClient, isLoginSuccessCode } from '../api/EcodeApiClient';
 import type { ApiResponse } from '../api/types';
 import { TokenStore } from './TokenStore';
 import { RSACrypto, type RsaInfo } from './RSACrypto';
@@ -152,8 +152,8 @@ export class AuthManager {
       }
       sessionCookie = extractSessionCookie(response.headers.get('set-cookie')) ?? sessionCookie;
 
-      const result = await response.json() as { msgcode?: string; msg?: string };
-      if (result.msgcode !== '0') {
+      const result = await response.json() as { msgcode?: unknown; msg?: string };
+      if (!isLoginSuccessCode(result.msgcode)) {
         return { success: false, message: result.msg || '登录被服务器拒绝' };
       }
       if (!sessionCookie) {
