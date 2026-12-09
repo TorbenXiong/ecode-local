@@ -1,4 +1,5 @@
 import type * as vscode from 'vscode';
+import { serverFingerprint } from '../../domain/text';
 import type { ConnectionProfile } from '../../domain/types';
 import { EcodeApiClient, isLoginSuccessCode } from '../api/EcodeApiClient';
 import type { ApiResponse } from '../api/types';
@@ -24,7 +25,7 @@ export class AuthManager {
 
   async connect(profile: ConnectionProfile, password: string): Promise<LoginResult> {
     const tokens = this.tokens(profile);
-    const result = await this.login(profile.serverUrl, profile.username, password, tokens);
+    const result = await this.login(profile, password, tokens);
     if (!result.success) {
       return result;
     }
@@ -75,7 +76,7 @@ export class AuthManager {
     if (!password) {
       return undefined;
     }
-    const result = await this.login(profile.serverUrl, profile.username, password, tokens);
+    const result = await this.login(profile, password, tokens);
     return result.success ? this.client : undefined;
   }
 
@@ -89,7 +90,7 @@ export class AuthManager {
     if (!password) {
       return undefined;
     }
-    const result = await this.login(profile.serverUrl, profile.username, password, tokens);
+    const result = await this.login(profile, password, tokens);
     return result.success ? this.client : undefined;
   }
 
@@ -103,12 +104,30 @@ export class AuthManager {
   }
 
   private async login(
-    serverUrl: string,
-    username: string,
+    profile: ConnectionProfile,
     password: string,
     tokens: TokenStore,
   ): Promise<LoginResult> {
-    const normalizedUrl = serverUrl.trim().replace(/\/+$/, '');
+    const fingerprint = serverFingerprint(profile.serverUrl, profile.username);
+    const legacy = await tokens.usesLegacyLogin(fingerprint);
+    const first = await this.tryLogin(profile, password, tokens, legacy);
+    if (!first.tryOtherFormat) {
+      return first;
+    }
+    const second = await this.tryLogin(profile, password, tokens, !legacy);
+    if (second.success) {
+      await tokens.setLegacyLogin(fingerprint, !legacy);
+    }
+    return second;
+  }
+
+  private async tryLogin(
+    profile: ConnectionProfile,
+    password: string,
+    tokens: TokenStore,
+    legacy: boolean,
+  ): Promise<LoginResult & { tryOtherFormat?: boolean }> {
+    const normalizedUrl = profile.serverUrl.trim().replace(/\/+$/, '');
     try {
       const client = this.clientFor(normalizedUrl);
       client.clearAuth();
@@ -129,7 +148,9 @@ export class AuthManager {
       const rsaInfo = await rsaResponse.json() as RsaInfo;
       const params = new URLSearchParams({
         islanguid: '7',
-        loginid: this.rsa.encryptWithRsa(rsaInfo, username),
+        loginid: legacy
+          ? profile.username
+          : this.rsa.encryptWithRsa(rsaInfo, profile.username),
         userpassword: this.rsa.encryptWithRsa(rsaInfo, password),
         logintype: '1',
         isie: 'false',
@@ -154,7 +175,11 @@ export class AuthManager {
 
       const result = await response.json() as { msgcode?: unknown; msg?: string };
       if (!isLoginSuccessCode(result.msgcode)) {
-        return { success: false, message: result.msg || '登录被服务器拒绝' };
+        return {
+          success: false,
+          message: result.msg || '登录被服务器拒绝',
+          tryOtherFormat: result.msgcode === '99' || result.msgcode === 99,
+        };
       }
       if (!sessionCookie) {
         return { success: false, message: '未获取到 session cookie' };
