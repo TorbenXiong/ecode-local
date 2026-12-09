@@ -8,6 +8,24 @@ export function isLoginSuccessCode(msgcode: unknown): boolean {
   return msgcode === '0' || msgcode === 0;
 }
 
+export function isLoginRsaEnabled(form: unknown): boolean {
+  if (!form || typeof form !== 'object' || !('loginSetting' in form)) {
+    throw new Error('登录表单缺少 loginSetting');
+  }
+  const settings = form.loginSetting;
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    throw new Error('登录表单的 loginSetting 格式无效');
+  }
+  const flag = 'openRSA' in settings ? settings.openRSA : undefined;
+  if (flag === '1' || flag === 1 || flag === true) {
+    return true;
+  }
+  if (flag === '0' || flag === 0 || flag === false || flag === undefined || flag === null || flag === '') {
+    return false;
+  }
+  throw new Error('登录表单的 openRSA 值无法识别');
+}
+
 export class EcodeApiClient {
   private cookie: string | undefined;
 
