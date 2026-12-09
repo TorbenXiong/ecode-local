@@ -1,7 +1,7 @@
 import type * as vscode from 'vscode';
 import { serverFingerprint } from '../../domain/text';
 import type { ConnectionProfile } from '../../domain/types';
-import { EcodeApiClient, isLoginSuccessCode } from '../api/EcodeApiClient';
+import { EcodeApiClient, isLoginRsaEnabled, isLoginSuccessCode } from '../api/EcodeApiClient';
 import type { ApiResponse } from '../api/types';
 import { TokenStore } from './TokenStore';
 import { RSACrypto, type RsaInfo } from './RSACrypto';
@@ -137,21 +137,44 @@ export class AuthManager {
       const initResponse = await fetchWithTimeout(`${normalizedUrl}/`);
       let sessionCookie = extractSessionCookie(initResponse.headers.get('set-cookie'));
 
-      const rsaResponse = await fetchWithTimeout(`${normalizedUrl}/rsa/weaver.rsa.GetRsaInfo`, {
-        headers: sessionCookie ? { Cookie: sessionCookie } : {},
+      const formResponse = await fetchWithTimeout(client.buildUrl('/api/hrm/login/getLoginForm'), {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(sessionCookie ? { Cookie: sessionCookie } : {}),
+        },
+        body: new URLSearchParams({ langid: '7', loginid: '' }),
+        redirect: 'manual',
       });
-      if (!rsaResponse.ok) {
-        return { success: false, message: `获取 RSA 公钥失败: HTTP ${rsaResponse.status}` };
+      // 未提供表单接口的旧部署沿用原有 RSA 登录流程。
+      const formUnavailable = formResponse.status === 404 || formResponse.status === 405;
+      if (!formResponse.ok && !formUnavailable) {
+        return { success: false, message: `读取 OA 登录设置失败: HTTP ${formResponse.status}` };
       }
-      sessionCookie = extractSessionCookie(rsaResponse.headers.get('set-cookie')) ?? sessionCookie;
-
-      const rsaInfo = await rsaResponse.json() as RsaInfo;
+      sessionCookie = extractSessionCookie(formResponse.headers.get('set-cookie')) ?? sessionCookie;
+      const useRsa = formUnavailable || isLoginRsaEnabled(await formResponse.json());
+      let loginId = profile.username;
+      let loginPassword = password;
+      if (useRsa) {
+        const rsaResponse = await fetchWithTimeout(`${normalizedUrl}/rsa/weaver.rsa.GetRsaInfo`, {
+          headers: sessionCookie ? { Cookie: sessionCookie } : {},
+        });
+        if (!rsaResponse.ok) {
+          return { success: false, message: `获取 RSA 公钥失败: HTTP ${rsaResponse.status}` };
+        }
+        sessionCookie = extractSessionCookie(rsaResponse.headers.get('set-cookie')) ?? sessionCookie;
+        const rsaInfo = await rsaResponse.json() as RsaInfo;
+        if (!legacy) {
+          loginId = this.rsa.encryptWithRsa(rsaInfo, loginId);
+        }
+        loginPassword = this.rsa.encryptWithRsa(rsaInfo, password);
+      } else if (!canSendPasswordWithoutRsa(new URL(normalizedUrl))) {
+        return { success: false, message: 'OA 未启用 RSA，请使用 HTTPS 地址连接以保护密码' };
+      }
       const params = new URLSearchParams({
         islanguid: '7',
-        loginid: legacy
-          ? profile.username
-          : this.rsa.encryptWithRsa(rsaInfo, profile.username),
-        userpassword: this.rsa.encryptWithRsa(rsaInfo, password),
+        loginid: loginId,
+        userpassword: loginPassword,
         logintype: '1',
         isie: 'false',
       });
@@ -167,6 +190,7 @@ export class AuthManager {
         method: 'POST',
         headers,
         body: params,
+        redirect: useRsa ? 'follow' : 'manual',
       });
       if (!response.ok) {
         return { success: false, message: `登录失败: HTTP ${response.status}` };
@@ -178,7 +202,7 @@ export class AuthManager {
         return {
           success: false,
           message: result.msg || '登录被服务器拒绝',
-          tryOtherFormat: result.msgcode === '99' || result.msgcode === 99,
+          tryOtherFormat: useRsa && (result.msgcode === '99' || result.msgcode === 99),
         };
       }
       if (!sessionCookie) {
@@ -215,6 +239,12 @@ export class AuthManager {
       profile.environmentId,
     );
   }
+}
+
+function canSendPasswordWithoutRsa(url: URL): boolean {
+  return url.protocol === 'https:' || (url.protocol === 'http:' && (
+    url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname)
+  ));
 }
 
 function extractSessionCookie(setCookie: string | null): string | undefined {

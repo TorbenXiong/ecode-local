@@ -12,6 +12,9 @@ suite('Auth manager', () => {
   let allowTree: boolean;
   let loginCode: unknown;
   let loginForms: URLSearchParams[];
+  let loginFormResponse: unknown;
+  let loginFormStatus: number;
+  let loginCookie: string | undefined;
   let requiredLoginId: string | undefined;
   let rsaRequests: number;
   let rotateSessionOnLogin: boolean;
@@ -30,6 +33,9 @@ suite('Auth manager', () => {
     allowTree = true;
     loginCode = '0';
     loginForms = [];
+    loginFormResponse = { loginSetting: { openRSA: '1' } };
+    loginFormStatus = 200;
+    loginCookie = undefined;
     requiredLoginId = undefined;
     rsaRequests = 0;
     rotateSessionOnLogin = false;
@@ -40,6 +46,12 @@ suite('Auth manager', () => {
       if (request.url === '/') {
         response.setHeader('Set-Cookie', 'ecology_JSessionid=test-session; Path=/');
         response.end('{}');
+        return;
+      }
+      if (request.url === '/api/hrm/login/getLoginForm' && request.method === 'POST') {
+        response.statusCode = loginFormStatus;
+        response.setHeader('Set-Cookie', 'ecology_JSessionid=form-session; Path=/');
+        response.end(JSON.stringify(loginFormResponse));
         return;
       }
       if (request.url === '/rsa/weaver.rsa.GetRsaInfo') {
@@ -58,6 +70,7 @@ suite('Auth manager', () => {
         }
         const form = new URLSearchParams(body);
         loginForms.push(form);
+        loginCookie = request.headers.cookie;
         if (rotateSessionOnLogin) {
           response.setHeader('Set-Cookie', 'ecology_JSessionid=authenticated-session; Path=/');
         }
@@ -137,6 +150,71 @@ suite('Auth manager', () => {
     assert.match(loginForms[0].get('userpassword') ?? '', /^[A-Za-z0-9+/]{342}==\|$/);
   });
 
+  for (const openRSA of ['0', 0, false, undefined]) {
+    test(`uses the unchanged password once when openRSA is ${JSON.stringify(openRSA)}`, async () => {
+      loginFormResponse = { loginSetting: { openRSA } };
+      const profile = { ...createProfile(baseUrl), username: '测试+user&1' };
+      const password = '  测试 +&=%#  ';
+      const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+
+      assert.ok((await auth.connect(profile, password)).success);
+      assert.strictEqual(rsaRequests, 0);
+      assert.strictEqual(treeRequests, 1);
+      assert.strictEqual(loginForms.length, 1);
+      assert.strictEqual(loginForms[0].get('loginid'), profile.username);
+      assert.strictEqual(loginForms[0].get('userpassword'), password);
+      assert.strictEqual(loginCookie, 'ecology_JSessionid=form-session');
+    });
+  }
+
+  for (const code of ['16', '99']) {
+    test(`stops after rejection ${code} with openRSA disabled`, async () => {
+      loginFormResponse = { loginSetting: { openRSA: '0' } };
+      loginCode = code;
+      const secrets = new MemorySecrets();
+      const auth = new AuthManager({ secrets } as never);
+      assert.strictEqual((await auth.connect(createProfile(baseUrl), 'test')).success, false);
+      assert.strictEqual(loginForms.length, 1);
+      assert.strictEqual(treeRequests, 0);
+      assert.deepStrictEqual(secrets.keys(), []);
+    });
+  }
+
+  test('keeps RSA for servers without a login form endpoint', async () => {
+    loginFormStatus = 404;
+    const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+    assert.ok((await auth.connect(createProfile(baseUrl), 'test')).success);
+    assert.strictEqual(rsaRequests, 1);
+    assert.strictEqual(loginForms.length, 1);
+  });
+
+  test('requires HTTPS before sending an unencrypted password to a remote host', async () => {
+    loginFormResponse = { loginSetting: { openRSA: '0' } };
+    const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+    const fetch = globalThis.fetch;
+    try {
+      // Route the simulated remote origin to the local fixture.
+      globalThis.fetch = (url, init) => fetch(baseUrl + new URL(String(url)).pathname, init);
+      const result = await auth.connect(createProfile('http://oa.example.test'), 'test');
+      assert.strictEqual(result.success, false);
+      assert.match(result.message, /HTTPS/);
+      assert.strictEqual(loginForms.length, 0);
+    } finally {
+      globalThis.fetch = fetch;
+    }
+  });
+
+  test('does not submit credentials when the login settings cannot be read', async () => {
+    const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+    for (const form of [{}, { loginSetting: null }, { loginSetting: { openRSA: 'unknown' } }]) {
+      loginFormResponse = form;
+      assert.strictEqual((await auth.connect(createProfile(baseUrl), 'test')).success, false);
+    }
+    loginFormStatus = 503;
+    assert.strictEqual((await auth.connect(createProfile(baseUrl), 'test')).success, false);
+    assert.strictEqual(loginForms.length, 0);
+  });
+
   test('retries with the original login ID and remembers the format across restarts', async () => {
     const profile = { ...createProfile(baseUrl), username: '测试+user&1' };
     requiredLoginId = profile.username;
@@ -156,7 +234,7 @@ suite('Auth manager', () => {
     }
   });
 
-  for (const code of [1, '1', 99, '99', '', false, null, undefined]) {
+  for (const code of [1, '1', '16', 99, '99', '', false, null, undefined]) {
     test(`rejects login code ${JSON.stringify(code)} before requesting the tree`, async () => {
       loginCode = code;
       const secrets = new MemorySecrets();
