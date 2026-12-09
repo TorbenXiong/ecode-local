@@ -11,6 +11,9 @@ suite('Auth manager', () => {
   let publicKey: string;
   let allowTree: boolean;
   let loginCode: unknown;
+  let loginForms: URLSearchParams[];
+  let requiredLoginId: string | undefined;
+  let rsaRequests: number;
   let rotateSessionOnLogin: boolean;
   let treeRequests: number;
   let treeCookie: string | undefined;
@@ -26,10 +29,13 @@ suite('Auth manager', () => {
   setup(async () => {
     allowTree = true;
     loginCode = '0';
+    loginForms = [];
+    requiredLoginId = undefined;
+    rsaRequests = 0;
     rotateSessionOnLogin = false;
     treeRequests = 0;
     treeCookie = undefined;
-    server = http.createServer((request, response) => {
+    server = http.createServer(async (request, response) => {
       response.setHeader('Content-Type', 'application/json');
       if (request.url === '/') {
         response.setHeader('Set-Cookie', 'ecology_JSessionid=test-session; Path=/');
@@ -37,6 +43,7 @@ suite('Auth manager', () => {
         return;
       }
       if (request.url === '/rsa/weaver.rsa.GetRsaInfo') {
+        rsaRequests++;
         response.end(JSON.stringify({
           rsa_pub: publicKey,
           rsa_code: 'test-salt',
@@ -45,10 +52,17 @@ suite('Auth manager', () => {
         return;
       }
       if (request.url === '/api/hrm/login/checkLogin' && request.method === 'POST') {
+        let body = '';
+        for await (const chunk of request.setEncoding('utf8')) {
+          body += chunk;
+        }
+        const form = new URLSearchParams(body);
+        loginForms.push(form);
         if (rotateSessionOnLogin) {
           response.setHeader('Set-Cookie', 'ecology_JSessionid=authenticated-session; Path=/');
         }
-        response.end(JSON.stringify({ msgcode: loginCode }));
+        const wrongFormat = requiredLoginId !== undefined && form.get('loginid') !== requiredLoginId;
+        response.end(JSON.stringify({ msgcode: wrongFormat ? '99' : loginCode }));
         return;
       }
       if (request.url === '/api/ecode/type/tree') {
@@ -115,7 +129,34 @@ suite('Auth manager', () => {
     assert.strictEqual(treeRequests, 1);
   });
 
-  for (const code of [1, '1', '', false, null, undefined]) {
+  test('uses encrypted credentials on the first attempt for modern servers', async () => {
+    const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+    assert.ok((await auth.connect(createProfile(baseUrl), 'test-password')).success);
+    assert.strictEqual(loginForms.length, 1);
+    assert.match(loginForms[0].get('loginid') ?? '', /^[A-Za-z0-9+/]{342}==\|$/);
+    assert.match(loginForms[0].get('userpassword') ?? '', /^[A-Za-z0-9+/]{342}==\|$/);
+  });
+
+  test('retries with the original login ID and remembers the format across restarts', async () => {
+    const profile = { ...createProfile(baseUrl), username: '测试+user&1' };
+    requiredLoginId = profile.username;
+    const secrets = new MemorySecrets();
+    const auth = new AuthManager({ secrets } as never);
+    assert.ok((await auth.connect(profile, 'test-password')).success);
+    assert.strictEqual(treeRequests, 1);
+    assert.ok(await new AuthManager({ secrets } as never).reconnect(profile));
+    assert.strictEqual(rsaRequests, 3);
+    assert.strictEqual(loginForms.length, 3);
+    const rsaBlock = /^[A-Za-z0-9+/]{342}==\|$/;
+    assert.match(loginForms[0].get('loginid') ?? '', rsaBlock);
+    assert.strictEqual(loginForms[1].get('loginid'), profile.username);
+    assert.strictEqual(loginForms[2].get('loginid'), profile.username);
+    for (const form of loginForms) {
+      assert.match(form.get('userpassword') ?? '', rsaBlock);
+    }
+  });
+
+  for (const code of [1, '1', 99, '99', '', false, null, undefined]) {
     test(`rejects login code ${JSON.stringify(code)} before requesting the tree`, async () => {
       loginCode = code;
       const secrets = new MemorySecrets();
@@ -124,6 +165,7 @@ suite('Auth manager', () => {
       const result = await auth.connect(createProfile(baseUrl), 'test-password');
 
       assert.strictEqual(result.success, false);
+      assert.strictEqual(loginForms.length, code === 99 || code === '99' ? 2 : 1);
       assert.strictEqual(treeRequests, 0);
       assert.deepStrictEqual(secrets.keys(), []);
     });
