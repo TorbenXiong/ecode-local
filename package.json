@@ -2,7 +2,7 @@
   "name": "ecode-vscode",
   "displayName": "Ecode Local",
   "description": "泛微 Ecode 本地开发扩展：安全同步、冲突保护、API/组件智能与选择性发布",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "publisher": "ecode-local",
   "license": "MIT",
   "repository": {
@@ -471,6 +471,7 @@
     "typescript": "^5.5.0"
   },
   "dependencies": {
-    "@babel/standalone": "7.5.5"
+    "@babel/standalone": "7.5.5",
+    "tough-cookie": "5.1.2"
   }
 }

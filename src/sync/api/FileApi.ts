@@ -279,7 +279,7 @@ function encodeContent(content: string): string {
   return Buffer.from(content, 'utf8').toString('base64');
 }
 
-function extractTreePayload(result: ApiResponse<unknown>): TreePayload {
+function treeResponseData(result: ApiResponse<unknown>): Record<string, unknown> {
   const wrapped = asRecord(result.data);
   const root = Object.keys(wrapped).length > 0
     ? wrapped
@@ -287,7 +287,17 @@ function extractTreePayload(result: ApiResponse<unknown>): TreePayload {
   const nested = root.data && typeof root.data === 'object' && !Array.isArray(root.data)
     ? root.data as Record<string, unknown>
     : undefined;
-  const data = nested ?? root;
+  return nested ?? root;
+}
+
+export function hasTreePayload(result: ApiResponse<unknown>): boolean {
+  const data = treeResponseData(result);
+  return Boolean(asTreeNode(data.system))
+    || [data.typeList, data.childFolder, data.childFile, data.resources].some(Array.isArray);
+}
+
+function extractTreePayload(result: ApiResponse<unknown>): TreePayload {
+  const data = treeResponseData(result);
   return {
     system: asTreeNode(data.system),
     typeList: asTreeNodes(data.typeList),

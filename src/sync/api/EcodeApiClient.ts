@@ -3,6 +3,7 @@ import { stat } from 'fs/promises';
 import { basename } from 'path';
 import { Readable } from 'stream';
 import type { ApiResponse } from './types';
+import type { SessionCookies } from '../auth/SessionCookies';
 
 export function isLoginSuccessCode(msgcode: unknown): boolean {
   return msgcode === '0' || msgcode === 0;
@@ -27,19 +28,19 @@ export function isLoginRsaEnabled(form: unknown): boolean {
 }
 
 export class EcodeApiClient {
-  private cookie: string | undefined;
+  private session: SessionCookies | undefined;
 
   constructor(
     private readonly baseUrl: string,
     private readonly timeoutMs = 30000,
   ) {}
 
-  setCookie(cookie: string): void {
-    this.cookie = cookie;
+  setSession(session: SessionCookies): void {
+    this.session = session;
   }
 
   clearAuth(): void {
-    this.cookie = undefined;
+    this.session = undefined;
   }
 
   getBaseUrl(): string {
@@ -74,9 +75,6 @@ export class EcodeApiClient {
       'Content-Length': String(Buffer.byteLength(body)),
       'X-Requested-With': 'XMLHttpRequest',
     };
-    if (this.cookie) {
-      headers.Cookie = this.cookie;
-    }
     return this.fetchResponse<T>(this.buildUrl(requestPath), {
       method: 'POST',
       headers,
@@ -85,13 +83,8 @@ export class EcodeApiClient {
   }
 
   async getRaw(requestPath: string): Promise<Response> {
-    const headers: Record<string, string> = {};
-    if (this.cookie) {
-      headers.Cookie = this.cookie;
-    }
     return this.fetchRaw(this.buildSameOriginUrl(requestPath), {
       method: 'GET',
-      headers,
     });
   }
 
@@ -123,9 +116,6 @@ export class EcodeApiClient {
       'Content-Length': String(header.length + file.size + footer.length),
       'X-Requested-With': 'XMLHttpRequest',
     };
-    if (this.cookie) {
-      headers.Cookie = this.cookie;
-    }
     return this.fetchResponse<T>(this.buildUrl(requestPath), {
       method: 'POST',
       headers,
@@ -135,11 +125,7 @@ export class EcodeApiClient {
   }
 
   private async request<T>(method: string, requestPath: string): Promise<ApiResponse<T>> {
-    const headers: Record<string, string> = {};
-    if (this.cookie) {
-      headers.Cookie = this.cookie;
-    }
-    return this.fetchResponse<T>(this.buildUrl(requestPath), { method, headers });
+    return this.fetchResponse<T>(this.buildUrl(requestPath), { method });
   }
 
   private async fetchResponse<T>(url: string, init: RequestInit): Promise<ApiResponse<T>> {
@@ -181,11 +167,12 @@ export class EcodeApiClient {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await fetch(url, {
+      const options: RequestInit = {
         ...init,
         redirect: 'manual',
         signal: controller.signal,
-      });
+      };
+      return await (this.session ? this.session.fetch(url, options) : fetch(url, options));
     } catch (error: unknown) {
       if (controller.signal.aborted) {
         const timeoutError = new Error(`请求超时 (${this.timeoutMs}ms)`);
