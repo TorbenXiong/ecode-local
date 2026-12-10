@@ -20,6 +20,12 @@ suite('Auth manager', () => {
   let rotateSessionOnLogin: boolean;
   let treeRequests: number;
   let treeCookie: string | undefined;
+  let homeCookies: string[];
+  let formCookies: string[];
+  let homeRedirect: boolean;
+  let loginRedirect: boolean;
+  let otherOrigin: string | undefined;
+  let treeHtml: boolean;
 
   suiteSetup(() => {
     const generated = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -41,16 +47,30 @@ suite('Auth manager', () => {
     rotateSessionOnLogin = false;
     treeRequests = 0;
     treeCookie = undefined;
+    homeCookies = ['ecology_JSessionid=test-session; Path=/'];
+    formCookies = ['ecology_JSessionid=form-session; Path=/'];
+    homeRedirect = false;
+    loginRedirect = false;
+    otherOrigin = undefined;
+    treeHtml = false;
     server = http.createServer(async (request, response) => {
       response.setHeader('Content-Type', 'application/json');
       if (request.url === '/') {
-        response.setHeader('Set-Cookie', 'ecology_JSessionid=test-session; Path=/');
+        response.setHeader('Set-Cookie', homeCookies);
+        if (homeRedirect) {
+          response.writeHead(302, { Location: '/landing' });
+        }
+        response.end('{}');
+        return;
+      }
+      if (request.url === '/landing') {
+        response.setHeader('Set-Cookie', 'route=node1; Path=/');
         response.end('{}');
         return;
       }
       if (request.url === '/api/hrm/login/getLoginForm' && request.method === 'POST') {
         response.statusCode = loginFormStatus;
-        response.setHeader('Set-Cookie', 'ecology_JSessionid=form-session; Path=/');
+        response.setHeader('Set-Cookie', formCookies);
         response.end(JSON.stringify(loginFormResponse));
         return;
       }
@@ -71,16 +91,34 @@ suite('Auth manager', () => {
         const form = new URLSearchParams(body);
         loginForms.push(form);
         loginCookie = request.headers.cookie;
+        if (otherOrigin) {
+          response.writeHead(307, { Location: otherOrigin });
+          response.end();
+          return;
+        }
+        if (loginRedirect) {
+          response.writeHead(302, { Location: '/login-result', 'Set-Cookie': 'JSESSIONID=verified; Path=/' });
+          response.end();
+          return;
+        }
         if (rotateSessionOnLogin) {
           response.setHeader('Set-Cookie', 'ecology_JSessionid=authenticated-session; Path=/');
         }
         const wrongFormat = requiredLoginId !== undefined && form.get('loginid') !== requiredLoginId;
-        response.end(JSON.stringify({ msgcode: wrongFormat ? '99' : loginCode }));
+        response.end(JSON.stringify({ msgcode: wrongFormat ? '99' : loginCode, user_token: 'fixture-token' }));
+        return;
+      }
+      if (request.url === '/login-result' && request.method === 'GET') {
+        response.end(JSON.stringify({ msgcode: '0' }));
         return;
       }
       if (request.url === '/api/ecode/type/tree') {
         treeRequests++;
         treeCookie = request.headers.cookie;
+        if (treeHtml) {
+          response.end('<html>Login</html>');
+          return;
+        }
         const hasValidSession = !rotateSessionOnLogin
           || treeCookie === 'ecology_JSessionid=authenticated-session';
         response.end(JSON.stringify(allowTree && hasValidSession
@@ -130,6 +168,85 @@ suite('Auth manager', () => {
     assert.strictEqual(result.success, true);
     assert.strictEqual(treeCookie, 'ecology_JSessionid=authenticated-session');
     assert.strictEqual(treeRequests, 1);
+  });
+
+  test('keeps JSESSIONID and the routing cookie across redirects and restarts', async () => {
+    homeCookies = ['JSESSIONID=initial; Path=/; HttpOnly', 'loginOnly=one; Path=/api/hrm'];
+    formCookies = [];
+    homeRedirect = true;
+    loginRedirect = true;
+    const secrets = new MemorySecrets();
+    const profile = createProfile(baseUrl);
+    const auth = new AuthManager({ secrets } as never);
+    assert.ok((await auth.connect(profile, 'test-password')).success);
+    assert.deepStrictEqual(loginCookie?.split('; ').sort(), ['JSESSIONID=initial', 'loginOnly=one', 'route=node1']);
+    assert.deepStrictEqual(treeCookie?.split('; ').sort(), ['JSESSIONID=verified', 'route=node1']);
+    assert.ok(await new AuthManager({ secrets } as never).getAuthenticatedClient(profile));
+    assert.deepStrictEqual(treeCookie?.split('; ').sort(), ['JSESSIONID=verified', 'route=node1']);
+    assert.strictEqual(loginForms.length, 1);
+    assert.strictEqual(treeRequests, 2);
+  });
+
+  test('stops after a successful login with no applicable cookie, even with a user token', async () => {
+    homeCookies = ['JSESSIONID=restricted; Secure; Path=/', 'portal=one; Path=/portal'];
+    formCookies = [];
+    const secrets = new MemorySecrets();
+    const auth = new AuthManager({ secrets } as never);
+    const result = await auth.connect(createProfile(baseUrl), 'test-password');
+    assert.strictEqual(result.success, false);
+    assert.match(result.message, /Cookie/);
+    assert.ok(!result.message.includes('fixture-token'));
+    assert.strictEqual(treeRequests, 0);
+    assert.deepStrictEqual(secrets.keys(), []);
+  });
+
+  test('does not accept a login page as a successful file tree response', async () => {
+    treeHtml = true;
+    const secrets = new MemorySecrets();
+    const result = await new AuthManager({ secrets } as never).connect(createProfile(baseUrl), 'test-password');
+    assert.strictEqual(result.success, false);
+    assert.match(result.message, /缺少文件树数据/);
+    assert.deepStrictEqual(secrets.keys(), []);
+  });
+
+  test('does not forward a redirected login to another origin', async () => {
+    let forwarded = 0;
+    const other = http.createServer((_request, response) => {
+      forwarded++;
+      response.end('{}');
+    });
+    await new Promise<void>(resolve => other.listen(0, '127.0.0.1', resolve));
+    try {
+      otherOrigin = `http://127.0.0.1:${(other.address() as AddressInfo).port}/login`;
+      const auth = new AuthManager({ secrets: new MemorySecrets() } as never);
+      const result = await auth.connect(createProfile(baseUrl), 'test-password');
+      assert.strictEqual(result.success, false);
+      assert.match(result.message, /307/);
+      assert.strictEqual(forwarded, 0);
+      assert.strictEqual(treeRequests, 0);
+    } finally {
+      await new Promise<void>(resolve => other.close(() => resolve()));
+    }
+  });
+
+  test('reports a missing Set-Cookie response without using the returned user token', async () => {
+    homeCookies = [];
+    formCookies = [];
+    const secrets = new MemorySecrets();
+    const result = await new AuthManager({ secrets } as never).connect(createProfile(baseUrl), 'test-password');
+    assert.strictEqual(result.success, false);
+    assert.match(result.message, /未收到 Set-Cookie/);
+    assert.strictEqual(treeRequests, 0);
+    assert.deepStrictEqual(secrets.keys(), []);
+  });
+
+  test('restores a session saved by version 0.9.4', async () => {
+    const secrets = new MemorySecrets();
+    const profile = createProfile(baseUrl);
+    await secrets.store(`ecode.v1.auth.${profile.environmentId}.cookie`, 'ecology_JSessionid=old');
+    assert.ok(await new AuthManager({ secrets } as never).getAuthenticatedClient(profile));
+    assert.strictEqual(treeCookie, 'ecology_JSessionid=old');
+    assert.strictEqual(loginForms.length, 0);
   });
 
   test('verifies the root file tree when the login success code is numeric zero', async () => {

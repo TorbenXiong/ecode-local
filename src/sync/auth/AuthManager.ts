@@ -2,8 +2,10 @@ import type * as vscode from 'vscode';
 import { serverFingerprint } from '../../domain/text';
 import type { ConnectionProfile } from '../../domain/types';
 import { EcodeApiClient, isLoginRsaEnabled, isLoginSuccessCode } from '../api/EcodeApiClient';
+import { hasTreePayload } from '../api/FileApi';
 import type { ApiResponse } from '../api/types';
 import { TokenStore } from './TokenStore';
+import { SessionCookies } from './SessionCookies';
 import { RSACrypto, type RsaInfo } from './RSACrypto';
 
 export interface LoginResult {
@@ -30,21 +32,6 @@ export class AuthManager {
       return result;
     }
 
-    const client = this.client;
-    const tree = client
-      ? await client.get('/api/ecode/type/tree')
-      : { status: false, msg: '未创建 API 客户端' };
-    if (!tree.status) {
-      await tokens.clearSession();
-      client?.clearAuth();
-      this.sessionVerified = false;
-      this.sessionIdentity = '';
-      return {
-        success: false,
-        message: `登录成功，但无法读取远端文件树${apiFailureDetail(tree)}`,
-      };
-    }
-
     await tokens.storePassword(password);
     return result;
   }
@@ -61,9 +48,12 @@ export class AuthManager {
     this.sessionIdentity = '';
     const cookie = await tokens.getCookie();
     if (cookie) {
-      client.setCookie(cookie);
-      const verified = await client.get('/api/ecode/type/tree');
-      if (verified.status) {
+      const session = SessionCookies.restore(profile.serverUrl, cookie);
+      client.setSession(session);
+      const verified = session.headerFor(client.buildUrl('/api/ecode/type/tree'))
+        && await client.get('/api/ecode/type/tree');
+      if (verified && verified.status && hasTreePayload(verified)) {
+        await tokens.storeCookie(session.serialize());
         this.sessionVerified = true;
         this.sessionIdentity = identity;
         return client;
@@ -134,14 +124,14 @@ export class AuthManager {
       this.sessionVerified = false;
       this.sessionIdentity = '';
 
-      const initResponse = await fetchWithTimeout(`${normalizedUrl}/`);
-      let sessionCookie = extractSessionCookie(initResponse.headers.get('set-cookie'));
+      const session = new SessionCookies(normalizedUrl);
+      const home = await fetchWithTimeout(session, `${normalizedUrl}/`);
+      await home.body?.cancel();
 
-      const formResponse = await fetchWithTimeout(client.buildUrl('/api/hrm/login/getLoginForm'), {
+      const formResponse = await fetchWithTimeout(session, client.buildUrl('/api/hrm/login/getLoginForm'), {
         method: 'POST',
         headers: {
           'X-Requested-With': 'XMLHttpRequest',
-          ...(sessionCookie ? { Cookie: sessionCookie } : {}),
         },
         body: new URLSearchParams({ langid: '7', loginid: '' }),
         redirect: 'manual',
@@ -151,18 +141,14 @@ export class AuthManager {
       if (!formResponse.ok && !formUnavailable) {
         return { success: false, message: `读取 OA 登录设置失败: HTTP ${formResponse.status}` };
       }
-      sessionCookie = extractSessionCookie(formResponse.headers.get('set-cookie')) ?? sessionCookie;
       const useRsa = formUnavailable || isLoginRsaEnabled(await formResponse.json());
       let loginId = profile.username;
       let loginPassword = password;
       if (useRsa) {
-        const rsaResponse = await fetchWithTimeout(`${normalizedUrl}/rsa/weaver.rsa.GetRsaInfo`, {
-          headers: sessionCookie ? { Cookie: sessionCookie } : {},
-        });
+        const rsaResponse = await fetchWithTimeout(session, `${normalizedUrl}/rsa/weaver.rsa.GetRsaInfo`);
         if (!rsaResponse.ok) {
           return { success: false, message: `获取 RSA 公钥失败: HTTP ${rsaResponse.status}` };
         }
-        sessionCookie = extractSessionCookie(rsaResponse.headers.get('set-cookie')) ?? sessionCookie;
         const rsaInfo = await rsaResponse.json() as RsaInfo;
         if (!legacy) {
           loginId = this.rsa.encryptWithRsa(rsaInfo, loginId);
@@ -182,11 +168,7 @@ export class AuthManager {
       const headers: Record<string, string> = {
         'Content-Type': 'application/x-www-form-urlencoded',
       };
-      if (sessionCookie) {
-        headers.Cookie = sessionCookie;
-      }
-
-      const response = await fetchWithTimeout(client.buildUrl('/api/hrm/login/checkLogin'), {
+      const response = await fetchWithTimeout(session, client.buildUrl('/api/hrm/login/checkLogin'), {
         method: 'POST',
         headers,
         body: params,
@@ -195,7 +177,6 @@ export class AuthManager {
       if (!response.ok) {
         return { success: false, message: `登录失败: HTTP ${response.status}` };
       }
-      sessionCookie = extractSessionCookie(response.headers.get('set-cookie')) ?? sessionCookie;
 
       const result = await response.json() as { msgcode?: unknown; msg?: string };
       if (!isLoginSuccessCode(result.msgcode)) {
@@ -205,12 +186,19 @@ export class AuthManager {
           tryOtherFormat: useRsa && (result.msgcode === '99' || result.msgcode === 99),
         };
       }
-      if (!sessionCookie) {
-        return { success: false, message: '未获取到 session cookie' };
+      const treePath = '/api/ecode/type/tree';
+      if (!session.headerFor(client.buildUrl(treePath))) {
+        return { success: false, message: session.missingCookieMessage() };
       }
-
-      client.setCookie(sessionCookie);
-      await tokens.storeCookie(sessionCookie);
+      client.setSession(session);
+      const tree = await client.get(treePath);
+      if (!tree.status || !hasTreePayload(tree)) {
+        client.clearAuth();
+        await tokens.clearSession();
+        const detail = tree.status ? '：响应中缺少文件树数据' : apiFailureDetail(tree);
+        return { success: false, message: `登录成功，但无法读取远端文件树${detail}` };
+      }
+      await tokens.storeCookie(session.serialize());
       this.sessionVerified = true;
       this.sessionIdentity = tokens.identity;
       return { success: true, message: '连接测试成功' };
@@ -247,12 +235,8 @@ function canSendPasswordWithoutRsa(url: URL): boolean {
   ));
 }
 
-function extractSessionCookie(setCookie: string | null): string | undefined {
-  const match = setCookie?.match(/ecology_JSessionid=([^;]+)/i);
-  return match ? `ecology_JSessionid=${match[1]}` : undefined;
-}
-
 async function fetchWithTimeout(
+  session: SessionCookies,
   input: string,
   init: RequestInit = {},
   timeoutMs = 30000,
@@ -260,7 +244,7 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    return await session.fetch(input, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timeout);
   }
